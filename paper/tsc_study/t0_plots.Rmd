@@ -1,0 +1,307 @@
+---
+title: "t0_plots"
+output: html_document
+date: "2026-11-02"
+---
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.width=8, fig.height=5.5)
+```
+
+```{r}
+library(Seurat)
+library(patchwork)
+library(pheatmap)
+library(ggplot2)
+library(RColorBrewer)
+library(dplyr)
+```
+
+## Plots for t0 placenta data
+```{r}
+# load in Seurat object
+matrix.su_T0_500g_harmony_3432 <- readRDS(
+  "matrix.su_T0_500g_harmony_3432.Rds"
+)
+```
+
+## K=4 clustering
+
+```{r batch-t0}
+
+scflame_t0_batch <- read.csv("t0_final_batch/scflame_alloc_eii_gmm_rep3.csv")
+matrix.su_T0_500g_harmony_3432$scflame_batch <- scflame_t0_batch$cluster
+
+latent_batch <- read.csv("t0_final_batch/scflame_latents_eii_gmm_rep3.csv")
+# Give the latent dimensions sensible names
+latent_batch <- as.matrix(latent_batch)
+colnames(latent_batch) <- paste0("latent_", seq_len(ncol(latent_batch)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_batch) <- colnames(matrix.su_T0_500g_harmony_3432)
+
+# Add it to the Seurat object
+matrix.su_T0_500g_harmony_3432[["latent_batch"]] <- CreateDimReducObject(
+  embeddings = latent_batch,
+  key = "LATENTSCFLAMEBATCH_",
+  assay = DefaultAssay(matrix.su_T0_500g_harmony_3432)
+)
+
+matrix.su_T0_500g_harmony_3432 <- RunUMAP(
+  matrix.su_T0_500g_harmony_3432,
+  reduction = "latent_batch",
+  dims = 1:ncol(latent_batch),
+  reduction.name = "latent_batch_umap"
+)
+
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "SCT_snn_res.0.4") + ggtitle("Paper clusters - t0")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "scflame_batch") + ggtitle("t0 - scFLAME batch corrected")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "Batch") + ggtitle("t24 - Batch")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "orig.ident") + ggtitle("t24 - Subbatch")
+
+batch_t0 <- u1 + u2 + u3 + u4
+batch_t0
+```
+
+
+```{r}
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_batch_umap", group.by = "SCT_snn_res.0.4") + ggtitle("Paper clusters - t0")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_batch_umap", group.by = "scflame_batch") + ggtitle("t0 - scFLAME batch corrected")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_batch_umap", group.by = "Batch") + ggtitle("t24 - Batch")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_batch_umap", group.by = "orig.ident") + ggtitle("t24 - Subbatch")
+
+batch_t0_scfl <- u1 + u2 + u3 + u4
+batch_t0_scfl
+```
+
+
+```{r}
+table(matrix.su_T0_500g_harmony_3432$scflame_batch, matrix.su_T0_500g_harmony_3432$orig.ident)
+```
+
+```{r subbatch-t0}
+
+scflame_t0_subbatch <- read.csv("t0_final_subbatch/scflame_alloc_eii_gmm_rep1.csv")
+matrix.su_T0_500g_harmony_3432$scflame_subbatch <- scflame_t0_subbatch$cluster
+
+latent_subbatch <- read.csv("t0_final_subbatch/scflame_latents_eii_gmm_rep1.csv")
+# Give the latent dimensions sensible names
+latent_subbatch <- as.matrix(latent_subbatch)
+colnames(latent_subbatch) <- paste0("latent_", seq_len(ncol(latent_subbatch)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_subbatch) <- colnames(matrix.su_T0_500g_harmony_3432)
+
+# Add it to the Seurat object
+matrix.su_T0_500g_harmony_3432[["latent_subbatch"]] <- CreateDimReducObject(
+  embeddings = latent_subbatch,
+  key = "LATENTSCFLAME_",
+  assay = DefaultAssay(matrix.su_T0_500g_harmony_3432)
+)
+
+matrix.su_T0_500g_harmony_3432 <- RunUMAP(
+  matrix.su_T0_500g_harmony_3432,
+  reduction = "latent_subbatch",
+  dims = 1:ncol(latent_subbatch),
+  reduction.name = "latent_subbatch_umap"
+)
+
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "SCT_snn_res.0.4") + ggtitle("Paper clusters - t0")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "scflame_subbatch") + ggtitle("t0 - scFLAME subbatch corrected")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "Batch") + ggtitle("t24 - Batch")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "orig.ident") + ggtitle("t24 - Subbatch")
+
+subbatch_t0 <- u1 + u2 + u3 + u4
+subbatch_t0
+```
+
+```{r}
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_subbatch_umap", group.by = "SCT_snn_res.0.4") + ggtitle("Paper clusters - t0")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_subbatch_umap", group.by = "scflame_subbatch") + ggtitle("t0 - scFLAME subbatch corrected")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_subbatch_umap", group.by = "Batch") + ggtitle("t24 - Batch")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_subbatch_umap", group.by = "orig.ident") + ggtitle("t24 - Subbatch")
+
+subbatch_t0_scfl <- u1 + u2 + u3 + u4
+subbatch_t0_scfl
+```
+
+```{r}
+table(matrix.su_T0_500g_harmony_3432$scflame_subbatch, matrix.su_T0_500g_harmony_3432$SCT_snn_res.0.4)
+```
+```{r}
+table(matrix.su_T0_500g_harmony_3432$scflame_subbatch, matrix.su_T0_500g_harmony_3432$Phase)
+```
+## Merging down from K=10
+
+```{r k10-merge}
+
+scflame_merges <- read.csv("t0_final_subbatch/cluster_allocations_2.csv")
+
+latent_K10_subbatch <- read.csv("t0_final_subbatch/scflame_latents_2_Kinit_10.csv")
+# Give the latent dimensions sensible names
+latent_K10_subbatch <- as.matrix(latent_K10_subbatch)
+colnames(latent_K10_subbatch) <- paste0("latent_", seq_len(ncol(latent_K10_subbatch)))
+
+rownames(latent_K10_subbatch) <- colnames(matrix.su_T0_500g_harmony_3432)
+
+# Add it to the Seurat object
+matrix.su_T0_500g_harmony_3432[["latent_K10_subbatch"]] <- CreateDimReducObject(
+  embeddings = latent_K10_subbatch,
+  key = "LATENTK4_",
+  assay = DefaultAssay(matrix.su_T0_500g_harmony_3432)
+)
+
+matrix.su_T0_500g_harmony_3432 <- RunUMAP(
+  matrix.su_T0_500g_harmony_3432,
+  reduction = "latent_K10_subbatch",
+  dims = 1:ncol(latent_K10_subbatch),
+  reduction.name = "latent_K10_subbatch_umap"
+)
+
+matrix.su_T0_500g_harmony_3432$Kinit10_K10 <- scflame_merges$Kinit10_K10
+matrix.su_T0_500g_harmony_3432$Kinit10_K9 <- scflame_merges$Kinit10_K9
+matrix.su_T0_500g_harmony_3432$Kinit10_K8 <- scflame_merges$Kinit10_K8
+matrix.su_T0_500g_harmony_3432$Kinit10_K7 <- scflame_merges$Kinit10_K7
+matrix.su_T0_500g_harmony_3432$Kinit10_K6 <- scflame_merges$Kinit10_K6
+matrix.su_T0_500g_harmony_3432$Kinit10_K5 <- scflame_merges$Kinit10_K5
+matrix.su_T0_500g_harmony_3432$Kinit10_K4 <- scflame_merges$Kinit10_K4
+matrix.su_T0_500g_harmony_3432$Kinit10_K3 <- scflame_merges$Kinit10_K3
+matrix.su_T0_500g_harmony_3432$Kinit10_K2 <- scflame_merges$Kinit10_K2
+
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap") + ggtitle("Paper clusters")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K10")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K9")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K8")
+u5 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K7")
+u6 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K6")
+u7 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K5")
+u8 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K4")
+u9 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Kinit10_K3")
+u10 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "Batch")
+u11 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "orig.ident")
+u12 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "latent_K10_subbatch_umap", group.by = "scflame_subbatch") + ggtitle("scFLAME - K=4 clusters")
+
+```
+```{r}
+u1 + u2 + u3 + u4 + u5 + u6 + u7 + u8 + u9 + u10 + u11 + u12 & theme(legend.position = "none")
+# This plot is large
+```
+
+Look at DBI score for most stable clustering
+
+```{r}
+history_df <- read.csv("t0_final_subbatch/merge_history_2.csv")
+k10_history <- history_df %>%
+  filter(K_init == 10) %>%
+  arrange(K) # Ensures line builds sequentially across the X-axis
+
+# Locate the exact coordinates of the minimum Davies-Bouldin Index
+best_step <- k10_history %>%
+  filter(dbi_score == min(dbi_score, na.rm = TRUE)) %>%
+  slice_head(n = 1) # Cleanly handles a mathematical tie if one occurs
+
+K_best  <- best_step$K
+dbi_min <- best_step$dbi_score
+K_true  <- 4
+
+p_dbi_selection <- ggplot(k10_history, aes(x = K, y = dbi_score)) +
+  theme_classic(base_size = 5.5) +
+  theme(
+    panel.grid.major.y = element_line(color = "grey95", linewidth = 0.1),
+    axis.line          = element_line(color = "black", linewidth = 0.2),
+    axis.ticks         = element_line(color = "black", linewidth = 0.2),
+    axis.text          = element_text(color = "black", size = 5.4),
+    axis.title         = element_text(color = "black", size = 5.4),
+    plot.margin        = margin(1, 1, 1, 1)
+  ) +
+  
+  geom_vline(xintercept = K_true, linetype = "dashed", color = "#475569", linewidth = 0.3) +
+  geom_vline(xintercept = K_best, linetype = "dotted", color = "#991B1B", linewidth = 0.3) +
+
+  geom_line(color = "#1E40AF", linewidth = 0.2) +
+  geom_point(color = "#1E40AF", size = 0.5) +
+  
+  geom_point(data = best_step, aes(x = K, y = dbi_score), 
+             color = "#991B1B", shape = 21, size = 1.2, stroke = 0.6, fill = "white") +
+  
+
+  annotate("text", x = K_true - 0.3, y = max(k10_history$dbi_score) * 0.95, 
+           label = paste0("Paper number (K = ", K_true, ")"), 
+           angle = 90, hjust = 1, size = 2, color = "#475569", fontface = "italic") +
+  
+  annotate("text", x = K_best + 0.3, y = max(k10_history$dbi_score) * 0.95, 
+           label = paste0("Optimal split (K = ", K_best, ")"), 
+           angle = 90, hjust = 1, size = 2, color = "#991B1B", fontface = "bold") +
+  
+
+  scale_x_continuous(breaks = seq(min(k10_history$K), max(k10_history$K), by = 1)) +
+  labs(
+    x = "Number of clusters (K)",
+    y = "Davies-Bouldin Index (DBI)"
+  )
+
+p_dbi_selection
+ggsave("dbi_score_trajectory.pdf", plot = p_dbi_selection, 
+       width = 50, height = 32, units = "mm")
+
+```
+
+```{r}
+u1 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap") + ggtitle("Paper clusters")
+u2 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "Kinit10_K6")
+u3 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "Kinit10_K5")
+u4 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "scflame_subbatch") + ggtitle("scFLAME - K=4 clusters")
+u5 <- DimPlot(matrix.su_T0_500g_harmony_3432, reduction = "umap", group.by = "Phase")
+
+u1 + u2 + u3 + u4 + u5
+```
+
+Could there be doublets?
+
+
+```{r}
+# Name of the clustering column in seu@meta.data
+clustering_name <- "Kinit10_K6"
+
+# Extract metadata
+df <- matrix.su_T0_500g_harmony_3432@meta.data
+
+# Calculate mean and median genes/UMIs per cluster
+stats <- df %>%
+  group_by(cluster = .data[[clustering_name]]) %>%
+  summarise(
+    mean_genes   = mean(nFeature_RNA, na.rm = TRUE),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    mean_UMIs    = mean(nCount_RNA, na.rm = TRUE),
+    median_UMIs  = median(nCount_RNA, na.rm = TRUE),
+    n_cells      = n(),
+    .groups = "drop"
+  )
+
+stats
+```
+
+
+```{r}
+# Name of the clustering column in seu@meta.data
+clustering_name <- "Kinit10_K10"
+
+# Extract metadata
+df <- matrix.su_T0_500g_harmony_3432@meta.data
+
+# Calculate mean and median genes/UMIs per cluster
+stats <- df %>%
+  group_by(cluster = .data[[clustering_name]]) %>%
+  summarise(
+    mean_genes   = mean(nFeature_RNA, na.rm = TRUE),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    mean_UMIs    = mean(nCount_RNA, na.rm = TRUE),
+    median_UMIs  = median(nCount_RNA, na.rm = TRUE),
+    n_cells      = n(),
+    .groups = "drop"
+  )
+
+stats
+```
+

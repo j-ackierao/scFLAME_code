@@ -1,0 +1,2570 @@
+---
+title: "inhibit_plots_merge"
+output: html_document
+date: "2026-10-29"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, fig.width=8, fig.height=5.5)
+```
+
+```{r}
+library(Seurat)
+library(patchwork)
+library(pheatmap)
+library(ggplot2)
+library(RColorBrewer)
+library(dplyr)
+library(ggrastr)
+library(tidyr)
+```
+
+## Plots for Inhibit data
+```{r}
+# load in Seurat object
+harmony_500g_matrix.su_I <- readRDS(
+  "harmony_500g_matrix.su_I.rds"
+)
+```
+
+```{r}
+
+# create umap reduction of harmony reduction
+
+harmony_500g_matrix.su_I <- RunUMAP(
+  harmony_500g_matrix.su_I,
+  reduction = "harmony",
+  dims = 1:30,
+  reduction.name = "harmony_umap"
+)
+```
+
+```{r remove-batch}
+harmony_500g_matrix.su_I <- subset(harmony_500g_matrix.su_I, subset = orig.ident != "Dups_8D_reps_N722")
+```
+
+
+# Loading original subbatch corrected scFLAME clustering
+
+We took the best ELBO of 5 runs for this, which was run with K=17.
+
+```{r original-subbatch}
+
+scflame_inhibit <- read.csv("subbatch_nolib/scflame_alloc_eii_gmm_rep4.csv")
+
+harmony_500g_matrix.su_I$scflame <- scflame_inhibit$cluster
+
+latent_inhibit <- read.csv("subbatch_nolib/scflame_latents_eii_gmm_rep4.csv")
+# Give the latent dimensions sensible names
+latent_inhibit <- as.matrix(latent_inhibit)
+colnames(latent_inhibit) <- paste0("latent_", seq_len(ncol(latent_inhibit)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_inhibit) <- colnames(harmony_500g_matrix.su_I)
+
+# Add it to the Seurat object
+harmony_500g_matrix.su_I[["latent_inhibit"]] <- CreateDimReducObject(
+  embeddings = latent_inhibit,
+  key = "LATENTSCFLAME_",
+  assay = DefaultAssay(harmony_500g_matrix.su_I)
+)
+
+harmony_500g_matrix.su_I <- RunUMAP(
+  harmony_500g_matrix.su_I,
+  reduction = "latent_inhibit",
+  dims = 1:ncol(latent_inhibit),
+  reduction.name = "latent_inhibit_umap"
+)
+```
+
+Find which resolution we should look at for the merging, where we initialised with K_init=25 and merged down to 2 clusters.
+
+These runs were corrected for sub-batch, with the main problematic library batch taken out.
+
+We did this 3 times - 'merge_history_2.csv' held the results with the best initial ELBO, although we also look briefly at the
+other two runs below to support what we will see, which is that a coarser resolution may be more appropriate for this dataset.
+
+```{r dbi-plotting}
+plot_dbi_trajectories <- function(history_list,
+                                  k_init      = 25,
+                                  K_true      = 17,
+                                  k_highlight = NULL,         # NEW: K to mark in orange
+                                  x_break_by  = 5,            # NEW: tick spacing on the K axis
+                                  colours     = c("#1E40AF", "#C2410C", "#0F766E"),
+                                  highlight_colour = "#EA580C",  # NEW
+                                  file    = NULL,
+                                  width   = 50,
+                                  height  = 32) {
+
+  stopifnot(!is.null(names(history_list)), all(names(history_list) != ""))
+
+  hist_all <- bind_rows(history_list, .id = "series") %>%
+    filter(K_init == k_init) %>%
+    mutate(series = factor(series, levels = names(history_list))) %>%
+    arrange(series, K)
+
+  best_steps <- hist_all %>%
+    group_by(series) %>%
+    slice_min(dbi_score, n = 1, with_ties = FALSE) %>%
+    ungroup()
+
+  for (i in seq_len(nrow(best_steps))) {
+    message(sprintf("%s: K_best = %d (DBI = %.3f)",
+                    best_steps$series[i], best_steps$K[i], best_steps$dbi_score[i]))
+  }
+
+  colours <- setNames(colours[seq_along(history_list)], names(history_list))
+  y_top   <- max(hist_all$dbi_score, na.rm = TRUE)
+
+  p <- ggplot(hist_all, aes(x = K, y = dbi_score, colour = series)) +
+    theme_classic(base_size = 5.5) +
+    theme(
+      panel.grid.major.y = element_line(color = "grey95", linewidth = 0.1),
+      axis.line          = element_line(color = "black", linewidth = 0.2),
+      axis.ticks         = element_line(color = "black", linewidth = 0.2),
+      axis.text          = element_text(color = "black", size = 5.4),
+      axis.title         = element_text(color = "black", size = 5.4),
+      legend.position    = "top",
+      legend.title       = element_blank(),
+      legend.text        = element_text(size = 5),
+      legend.key.size    = unit(2, "mm"),
+      legend.margin      = margin(0, 0, 0, 0),
+      legend.box.margin  = margin(0, 0, -4, 0),
+      plot.margin        = margin(1, 1, 1, 1)
+    ) +
+    geom_vline(xintercept = K_true, linetype = "dashed",
+               color = "#475569", linewidth = 0.3) +
+    geom_line(linewidth = 0.2) +
+    geom_point(size = 0.5) +
+    geom_point(data = best_steps, shape = 21, size = 1.2, stroke = 0.6,
+               fill = "white", show.legend = FALSE) +
+    annotate("text", x = K_true - 0.3, y = y_top * 0.95,
+             label = paste0("Published (K = ", K_true, ")"),
+             angle = 90, hjust = 1, size = 2, color = "#475569",
+             fontface = "italic") +
+    scale_colour_manual(values = colours) +
+    scale_x_continuous(breaks = scales::breaks_width(x_break_by)) +   # NEW
+    labs(x = "Number of clusters (K)",
+         y = "Davies-Bouldin Index (DBI)")
+
+  # NEW: orange ring + label at the K used for interpretation
+  if (!is.null(k_highlight)) {
+    hl <- hist_all %>% filter(K == k_highlight)
+    p <- p +
+      geom_point(data = hl, shape = 21, size = 1.6, stroke = 0.6,
+                 colour = highlight_colour, fill = NA, show.legend = FALSE) 
+  }
+
+  if (!is.null(file)) {
+    ggsave(file, plot = p, width = width, height = height,
+           units = "mm", useDingbats = FALSE)
+  }
+  p
+}
+
+histories <- list(
+  "Run 0"   = read.csv("subbatch_nolib/merge_history_0.csv"),
+  "Run 1" = read.csv("subbatch_nolib/merge_history_1.csv"),
+  "Run 2" = read.csv("subbatch_nolib/merge_history_2.csv")
+)
+
+p_dbi <- plot_dbi_trajectories(histories, k_init = 25, K_true = 17,
+                               file = "dbi_score_trajectory_combined.pdf")
+```
+
+
+```{r}
+p_dbi_run2 <- plot_dbi_trajectories(
+  list("Run 2" = read.csv("subbatch_nolib/merge_history_2.csv")),
+  k_init = 25, K_true = 17, k_highlight = 10, x_break_by = 5,
+  colours = "#0F766E"
+) + theme(legend.position = "none")
+
+p_dbi_run2 <- p_dbi_run2 + theme(legend.position = "none")
+ggsave("dbi_score_trajectory_run2.pdf", p_dbi_run2,
+       width = 46, height = 32, units = "mm")
+```
+
+
+
+Go forward with K=10. We focus on the K=10 solution from Run 2 (with one of the lowest initial ELBO) in subsequent analyses, though
+we do briefly compare the clusterings at K_best for all runs. We also look at UMAPs for the K=17 solution from Run 2, 
+and the original K=25 solution for Run 2.
+
+Although K=8 is the lowest DBI, you don't see the LP and JZP clusters until K=10 resolution. This resolution still has a low score.
+
+
+```{r load-merges}
+
+merge_run_0 <- read.csv("subbatch_nolib/cluster_allocations_0.csv")
+merge_run_1 <- read.csv("subbatch_nolib/cluster_allocations_1.csv")
+merge_run_2 <- read.csv("subbatch_nolib/cluster_allocations_2.csv")
+
+harmony_500g_matrix.su_I$K8_run0 <- merge_run_0$Kinit25_K8
+harmony_500g_matrix.su_I$K7_run1 <- merge_run_1$Kinit25_K7
+harmony_500g_matrix.su_I$K8_run2 <- merge_run_2$Kinit25_K8
+harmony_500g_matrix.su_I$K9_run2 <- merge_run_2$Kinit25_K9
+harmony_500g_matrix.su_I$K10_run2 <- merge_run_2$Kinit25_K10
+harmony_500g_matrix.su_I$K17_run2 <- merge_run_2$Kinit25_K17
+harmony_500g_matrix.su_I$K25_run2 <- merge_run_2$Kinit25_K25
+
+latent_merge <- read.csv("subbatch_nolib/scflame_latents_2_Kinit_25.csv")
+# Give the latent dimensions sensible names
+latent_merge <- as.matrix(latent_merge)
+colnames(latent_merge) <- paste0("latent_", seq_len(ncol(latent_merge)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_merge) <- colnames(harmony_500g_matrix.su_I)
+
+# Add it to the Seurat object
+harmony_500g_matrix.su_I[["latent_merge"]] <- CreateDimReducObject(
+  embeddings = latent_merge,
+  key = "LATENTMERGE_",
+  assay = DefaultAssay(harmony_500g_matrix.su_I)
+)
+
+harmony_500g_matrix.su_I <- RunUMAP(
+  harmony_500g_matrix.su_I,
+  reduction = "latent_merge",
+  dims = 1:ncol(latent_merge),
+  reduction.name = "latent_merge_umap"
+)
+```
+
+
+
+```{r umap_og}
+# UMAP (change redction to latent_inhibit_batch_umap or latent_inhibit_umap or harmony_umap)
+q1 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "SCT_snn_res.0.8") + ggtitle("Paper clusters")
+q2 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "scflame") + ggtitle("scFLAME subbatch corrected")
+q3 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "orig.ident") + NoLegend()
+q4 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K8_run0") + ggtitle("K=8 run 0")
+q5 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K7_run1") + ggtitle("K=7 run 1")
+q6 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K8_run2") + ggtitle("K=8 run 2")
+q1 + q2 + q3 + q4 + q5 + q6 + plot_layout(ncol=3)
+```
+
+```{r all_res_umap}
+# UMAP (change redction to latent_inhibit_batch_umap or latent_inhibit_umap or harmony_umap)
+q4 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K25_run2") + ggtitle("K=25 run 2")
+q5 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K17_run2") + ggtitle("K=17 run 2")
+q6 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K10_run2") + ggtitle("K=10 run 2")
+q7 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K9_run2") + ggtitle("K=9 run 2")
+q8 <- DimPlot(harmony_500g_matrix.su_I, reduction = "umap", group.by = "K8_run2") + ggtitle("K=8 run 2")
+q4 + q5 + q6 + q7 + q8 + plot_layout(ncol=3)
+```
+
+
+
+```{r merge_umap}
+# UMAP (change redction to latent_inhibit_batch_umap or latent_inhibit_umap or harmony_umap)
+q1 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "SCT_snn_res.0.8") + ggtitle("Paper clusters")
+q2 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "scflame") + ggtitle("scFLAME subbatch corrected")
+q3 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "orig.ident") + NoLegend()
+q4 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "K8_run2") + ggtitle("K=8 run 2")
+q5 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "Age")
+q6 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "K25_run2") + ggtitle("K=25 run 2")
+q1 + q2 + q3 + q4 + q5 + q6 + plot_layout(ncol=3)
+```
+
+Very broad clusters now!
+
+## Pseudotime trajectory analysis (section 4)
+
+First, look at proportion of t0 cells in each cluster:
+
+```{r}
+table(harmony_500g_matrix.su_I$K8_run2, harmony_500g_matrix.su_I$Age)
+# Cluster 2 has most t0 (and highest proportion)
+```
+```{r}
+table(harmony_500g_matrix.su_I$K10_run2, harmony_500g_matrix.su_I$Age)
+# Cluster 2 still has most t0 (and highest proportion). Looks like mostly age 1 cells have split off as cluster 3
+```
+
+This tells us which cluster to use as the root.
+
+# Sub-batch
+
+```{r slingshot-subbatch}
+library(slingshot)
+
+# --- 1. scFLAME UMAP as a cells x 2 matrix ---
+umap <- Embeddings(harmony_500g_matrix.su_I, reduction = "latent_merge_umap")[, 1:2]
+if (inherits(umap, "DimReduc")) umap <- Embeddings(umap)
+umap <- as.matrix(umap)
+# If it has no rownames, assume same cell order as the object
+if (is.null(rownames(umap))) rownames(umap) <- colnames(harmony_500g_matrix.su_I)
+umap <- umap[colnames(harmony_500g_matrix.su_I), 1:2]
+
+cl <- as.character(harmony_500g_matrix.su_I@meta.data[["K10_run2"]])   # or scflame_batch
+names(cl) <- colnames(harmony_500g_matrix.su_I)
+stopifnot(length(cl) == nrow(umap))
+
+# Drop cells without a label
+keep <- !is.na(cl)
+umap <- umap[keep, ]
+cl   <- cl[keep]
+
+# --- 3. Slingshot ---
+root_cluster <- "3"   
+sl <- slingshot(umap, clusterLabels = cl, start.clus = root_cluster)
+
+# --- 4. Plot ---
+pt <- rowMeans(slingPseudotime(sl), na.rm = TRUE)
+age <- harmony_500g_matrix.su_I$Age[match(names(pt), colnames(harmony_500g_matrix.su_I))]
+cor(pt, age, method = "spearman")
+boxplot(pt ~ factor(age), xlab = "Age (h)", ylab = "Pseudotime")
+pt_cols <- colorRampPalette(brewer.pal(9, "YlGnBu"))(100)[cut(pt, 100)]
+```
+0.7188 correlation
+
+```{r slingshot-subbatch-umap}
+
+par(mfrow = c(1, 1))
+
+# Clusters + lineages
+#clus_cols <- setNames(colorRampPalette(brewer.pal(8, "Set2"))(length(unique(cl))), sort(unique(cl)))
+#plot(umap, col = clus_cols[cl], pch = 16, cex = 0.4, asp = 1, main = "scFLAME clusters")
+#lines(SlingshotDataSet(sl), lwd = 2, col = "black")
+#legend("topright", legend = names(clus_cols), col = clus_cols, pch = 16, bty = "n", cex = 0.8)
+
+# Pseudotime
+plot(umap, col = pt_cols, pch = 16, cex = 0.4, asp = 1, main = "Pseudotime")
+lines(SlingshotDataSet(sl), lwd = 2, col = "black")
+
+
+```
+
+
+```{r}
+# Compare to ages
+DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "Age")
+```
+
+# Monocle3 (as in the paper)
+
+Only look at this for sub-batch currently.
+
+First identify JZP and LP cells. As in Methods in the original paper:
+"JZP identity was assigned by detecting clusters with high activity of Ascl2 regulons, and LP identity by Gcm1 regulon."
+
+We used expression of these two markers instead.
+
+```{r jzp-lp}
+DotPlot(harmony_500g_matrix.su_I, features = c("Ascl2", "Gcm1"), group.by = "K8_run2") + RotatedAxis()
+```
+So we still maybe have JZP in cluster 1 and LP in Cluster 0. Hoever, Cluster 1 is a very big cluster encompassing most of the late stage cells.
+
+```{r jzp-lp-K25}
+DotPlot(harmony_500g_matrix.su_I, features = c("Ascl2", "Elf5", "Gcm1"), group.by = "K10_run2") + RotatedAxis()
+```
+
+At K=10 resolution, the JZP cluster emerges again. Maybe we should focus on this resolution for the rest?
+
+
+
+```{r monocle-K10}
+library(monocle3)
+
+# --- scFLAME clustering and embedding ---
+cl <- as.character(harmony_500g_matrix.su_I@meta.data[["K10_run2"]])
+umap <- Embeddings(harmony_500g_matrix.su_I, reduction = "latent_merge_umap")[, 1:2]
+stopifnot(length(cl) == ncol(harmony_500g_matrix.su_I), all(rownames(umap) == colnames(harmony_500g_matrix.su_I)))
+
+# --- Build the cell_data_set from raw counts (stays sparse) ---
+DefaultAssay(harmony_500g_matrix.su_I) <- "RNA"
+harmony_500g_matrix.su_I <- tryCatch(JoinLayers(harmony_500g_matrix.su_I, assay = "RNA"), error = function(e) harmony_500g_matrix.su_I)
+counts <- GetAssayData(harmony_500g_matrix.su_I, assay = "RNA", layer = "counts")
+
+cell_md <- data.frame(scflame = cl, row.names = colnames(harmony_500g_matrix.su_I))
+gene_md <- data.frame(gene_short_name = rownames(counts), row.names = rownames(counts))
+cds <- new_cell_data_set(counts, cell_metadata = cell_md, gene_metadata = gene_md)
+
+# --- Inject scFLAME UMAP (preprocess_cds is needed internally) ---
+cds <- preprocess_cds(cds, num_dim = 50)
+reducedDims(cds)$UMAP <- umap[colnames(cds), ]
+
+# --- Cluster (required by learn_graph), then fit the trajectory ---
+cds <- cluster_cells(cds, reduction_method = "UMAP")
+
+cds <- learn_graph(cds, use_partition = FALSE, close_loop=FALSE)
+
+get_earliest_principal_node <- function(cds, col = "time", value = "T0") {
+  cell_ids <- which(colData(cds)[, col] == value)
+  closest_vertex <- cds@principal_graph_aux[["UMAP"]]$pr_graph_cell_proj_closest_vertex
+  closest_vertex <- as.matrix(closest_vertex[colnames(cds), ])
+  igraph::V(principal_graph(cds)[["UMAP"]])$name[
+    as.numeric(names(which.max(table(closest_vertex[cell_ids, ]))))]
+}
+
+root_node <- get_earliest_principal_node(cds, col = "scflame", value = "2")
+jzp_node  <- get_earliest_principal_node(cds, col = "scflame", value = "9")
+lp_node   <- get_earliest_principal_node(cds, col = "scflame", value = "0")
+
+cds <- order_cells(cds, root_pr_nodes = root_node)
+
+```
+
+```{r plot-monocle1-K10, fig.height = 3, fig.width = 8}
+colData(cds)$Age <- harmony_500g_matrix.su_I$Age
+colData(cds)$scflame <- harmony_500g_matrix.su_I$K10_run2
+
+p1 <- plot_cells(cds, color_cells_by = "scflame",
+           label_groups_by_cluster = FALSE, label_leaves = FALSE,
+           label_branch_points = TRUE, group_label_size = 3, cell_size = 0.3)
+
+p2 <- plot_cells(cds, color_cells_by = "pseudotime",
+           label_cell_groups = FALSE, label_leaves = FALSE,
+           label_branch_points = FALSE, graph_label_size = 1.5, cell_size = 0.3)
+
+p3 <- plot_cells(cds, color_cells_by = "Age",
+           label_cell_groups = FALSE, label_leaves = FALSE,
+           label_branch_points = FALSE, graph_label_size = 1.5, alpha=0.7, cell_size = 0.3)
+
+p1 + p2 + p3
+```
+
+```{r monocle-correlation}
+pt  <- pseudotime(cds)
+age <- colData(cds)$Age
+
+ok <- is.finite(pt)            # cells unreachable from the root get Inf
+sum(!ok)                       # should be 0 with use_partition = FALSE
+
+cor(pt[ok], age[ok], method = "spearman")
+cor.test(pt[ok], age[ok], method = "spearman", exact = FALSE)   # with a P-value
+```
+
+
+```{r jzp-lp-paths-K10}
+library(igraph)
+cds_jzp <- choose_graph_segments(cds, reduction_method = "UMAP",
+                                 starting_pr_node = root_node, ending_pr_nodes = jzp_node,
+                                 clear_cds = FALSE)
+cds_lp  <- choose_graph_segments(cds, reduction_method = "UMAP",
+                                 starting_pr_node = root_node, ending_pr_nodes = lp_node,
+                                 clear_cds = FALSE)
+
+# Fixed colours per scFLAME cluster, so both panels match
+all_cl  <- sort(unique(as.character(colData(cds)$scflame)))
+cl_cols <- setNames(scales::hue_pal()(length(all_cl)), all_cl)
+
+# Full UMAP and full principal graph (drawn in every panel)
+umap  <- reducedDims(cds)$UMAP
+cells <- data.frame(UMAP1 = umap[, 1], UMAP2 = umap[, 2],
+                    cluster = as.character(colData(cds)$scflame),
+                    row.names = colnames(cds))
+
+nodes <- t(cds@principal_graph_aux[["UMAP"]]$dp_mst)
+el    <- igraph::as_edgelist(principal_graph(cds)[["UMAP"]])
+edges <- data.frame(x = nodes[el[, 1], 1], y = nodes[el[, 1], 2],
+                    xend = nodes[el[, 2], 1], yend = nodes[el[, 2], 2])
+
+xlim <- range(cells$UMAP1); ylim <- range(cells$UMAP2)
+
+plot_branch <- function(branch_cds) {
+  df <- cells[colnames(branch_cds), ]
+  ggplot() +
+    geom_point(data = df, aes(UMAP1, UMAP2, colour = cluster),
+               size = 0.3, alpha = 0.4) +
+    geom_segment(data = edges, aes(x = x, y = y, xend = xend, yend = yend),
+                 colour = "black", linewidth = 0.4) +
+    scale_colour_manual(values = cl_cols) +
+    coord_cartesian(xlim = xlim, ylim = ylim) +
+    theme_classic(base_size = 12) +
+    theme(legend.position = "none")
+}
+
+p_jzp <- plot_branch(cds_jzp) + ggtitle("JZP")
+p_lp  <- plot_branch(cds_lp) + ggtitle("LP")
+
+(p_jzp | p_lp) + theme(plot.tag = element_text(face = "bold", size = 12))
+
+```
+
+```{r branch-speaman}
+# Per branch
+rho_branch <- function(branch_cds) {
+  cells <- colnames(branch_cds)
+  cor(pt[cells], colData(cds)[cells, "Age"], method = "spearman")
+}
+rho_branch(cds_lp); rho_branch(cds_jzp)
+
+```
+
+
+
+```{r}
+
+# ── Data ────────────────────────────────────────────────────────────────────
+umap  <- reducedDims(cds)$UMAP
+cells <- data.frame(UMAP1 = umap[, 1], UMAP2 = umap[, 2],
+                    cluster = as.character(colData(cds)$scflame),
+                    pt = pseudotime(cds)[colnames(cds)],
+                    row.names = colnames(cds))
+
+g     <- principal_graph(cds)[["UMAP"]]
+nodes <- t(cds@principal_graph_aux[["UMAP"]]$dp_mst)
+el    <- as_edgelist(g)
+edges <- data.frame(x = nodes[el[, 1], 1], y = nodes[el[, 1], 2],
+                    xend = nodes[el[, 2], 1], yend = nodes[el[, 2], 2])
+
+path_edges <- function(end_node) {               # graph path root -> endpoint
+  v <- names(shortest_paths(g, root_node, end_node)$vpath[[1]])
+  data.frame(x = nodes[head(v, -1), 1], y = nodes[head(v, -1), 2],
+             xend = nodes[v[-1], 1], yend = nodes[v[-1], 2])
+}
+
+# ── Colours ─────────────────────────────────────────────────────────────────
+cl_cols <- c("0" = "#9467BD",   # LP       (purple)
+             "1" = "#FF7F0E",   # late     (orange)
+             "2" = "#1F77B4",   # stem-like (blue)
+             "3" = "#E377C2",   # stem-like (pink)
+             "4" = "grey70",    # technical
+             "5" = "#BCBD22",   # all ages (olive)
+             "6" = "#8C564B",   # late     (brown)
+             "7" = "#2CA02C",   # stem-like (green)
+             "8" = "#D62728",   # late     (red)
+             "9" = "#17BECF")   # JZP      (cyan)                        # LP
+pt_scale <- scale_colour_viridis_c(option = "viridis", name = "Pseudotime",
+                                   na.value = "grey85")
+
+# ── Shared theme ────────────────────────────────────────────────────────────
+theme_umap <- theme_void(base_size = 5.8) +
+  theme(plot.title      = element_text(size = 6, hjust = 0.5),
+        legend.text     = element_text(size = 5),
+        legend.title    = element_text(size = 5.5),
+        legend.key.size = unit(2, "mm"),
+        plot.margin     = margin(2, 2, 2, 2))
+
+umap_label <- list(
+  annotate("segment", x = min(cells$UMAP1), xend = min(cells$UMAP1) + 2,
+           y = min(cells$UMAP2), yend = min(cells$UMAP2),
+           linewidth = 0.25, arrow = arrow(length = unit(0.8, "mm"))),
+  annotate("segment", x = min(cells$UMAP1), xend = min(cells$UMAP1),
+           y = min(cells$UMAP2), yend = min(cells$UMAP2) + 2,
+           linewidth = 0.25, arrow = arrow(length = unit(0.8, "mm"))),
+  annotate("text", x = min(cells$UMAP1) + 1, y = min(cells$UMAP2) - 0.6,
+           label = "UMAP1", size = 4.5 / .pt),
+  annotate("text", x = min(cells$UMAP1) - 0.6, y = min(cells$UMAP2) + 1,
+           label = "UMAP2", size = 4.5 / .pt, angle = 90)
+)
+
+graph_layer <- geom_segment(data = edges, aes(x, y, xend = xend, yend = yend),
+                            colour = "black", linewidth = 0.25)
+
+# ── Panel 1: clusters ───────────────────────────────────────────────────────
+#p_cl <- ggplot(cells, aes(UMAP1, UMAP2)) +
+#  geom_point_rast(aes(colour = cluster), size = 0.05, stroke = 0, raster.dpi = 600) +
+#  graph_layer +
+#  scale_colour_manual(values = cl_cols, name = "Cluster",
+#                      guide = guide_legend(override.aes = list(size = 1.2))) +
+#  coord_fixed() + umap_label + theme_umap
+
+# ── Panel 2: pseudotime ─────────────────────────────────────────────────────
+p_pt <- ggplot(cells[order(cells$pt), ], aes(UMAP1, UMAP2)) +
+  geom_point_rast(aes(colour = pt), size = 0.05, stroke = 0, raster.dpi = 600) +
+  graph_layer + pt_scale +
+  coord_fixed() + ggtitle("Pseudotime") + theme_umap
+
+# ── Panels 3–4: branches ────────────────────────────────────────────────────
+plot_branch <- function(branch_cds, end_node, title) {
+  on  <- cells[rownames(cells) %in% colnames(branch_cds), ]
+  off <- cells[!rownames(cells) %in% colnames(branch_cds), ]
+  ggplot() +
+    geom_point_rast(data = off, aes(UMAP1, UMAP2), colour = "grey90",
+                    size = 0.05, stroke = 0, raster.dpi = 600) +
+    geom_point_rast(data = on, aes(UMAP1, UMAP2, colour = cluster),
+                    size = 0.05, stroke = 0, raster.dpi = 600) +
+    geom_segment(data = edges, aes(x, y, xend = xend, yend = yend),
+                 colour = "grey60", linewidth = 0.15) +
+    geom_segment(data = path_edges(end_node), aes(x, y, xend = xend, yend = yend),
+                 colour = "black", linewidth = 0.3, lineend = "round") +
+    scale_colour_manual(values = cl_cols, name = "Cluster", drop = FALSE,
+                        guide = guide_legend(override.aes = list(size = 1.2))) +
+    coord_fixed() + ggtitle(title) + theme_umap
+}
+
+
+p_jzp <- plot_branch(cds_jzp, jzp_node, "JZP branch")
+p_lp  <- plot_branch(cds_lp,  lp_node,  "LP branch")
+
+# ── Assemble and save ───────────────────────────────────────────────────────
+fig_traj <- (p_pt | p_jzp | p_lp) + plot_layout(guides = "collect") & theme(legend.position = "bottom")
+ggsave("fig_trajectory_umaps.svg", fig_traj, width = 92, height = 48,
+        units = "mm", device = svglite::svglite)
+```
+
+```{r}
+# Store pseudotime in colData so it survives subsetting
+colData(cds)$pseudotime <- pseudotime(cds)
+
+top_branch_genes <- function(cds, branch_cds, min_pct = 0.05, n_cores = 4) {
+  sub <- cds[, colnames(branch_cds)]
+
+  pct <- Matrix::rowMeans(counts(sub) > 0)
+  sub <- sub[pct >= min_pct, ]
+
+  res <- graph_test(sub, neighbor_graph = "principal_graph", cores = n_cores, verbose=FALSE)
+  res <- subset(res, q_value < 0.05)
+
+  pt <- pseudotime(cds)[colnames(sub)]
+  stopifnot(!is.null(pt), all(is.finite(pt)))   # fail early with a clear message
+
+  # Normalised, log-transformed expression for significant genes only
+  m    <- counts(sub)[rownames(res), , drop = FALSE]
+  expr <- log1p(Matrix::t(Matrix::t(m) / size_factors(sub)))
+
+  res$rho_pseudotime <- apply(as.matrix(expr), 1, cor, y = pt, method = "spearman")
+
+  res[order(res$morans_I, decreasing = TRUE),
+      c("gene_short_name", "morans_I", "q_value", "rho_pseudotime")]
+}
+
+jzp_tbl <- top_branch_genes(cds, cds_jzp)
+lp_tbl  <- top_branch_genes(cds, cds_lp)
+
+head(jzp_tbl, 20)
+head(lp_tbl, 20)
+```
+
+
+```{r}
+jzp_up <- subset(jzp_tbl, rho_pseudotime > 0.2)$gene_short_name
+lp_up  <- subset(lp_tbl,  rho_pseudotime > 0.2)$gene_short_name
+
+jzp_specific <- setdiff(jzp_up, lp_up)
+lp_specific  <- setdiff(lp_up, jzp_up)
+
+head(jzp_tbl[jzp_tbl$gene_short_name %in% jzp_specific, ], 15)
+head(lp_tbl[lp_tbl$gene_short_name %in% lp_specific, ], 15)
+```
+
+
+```{r branch-genes-K10}
+lp_genes  <- c("Tmem37", "Car4", "F2rl1")
+jzp_genes <- c("Ascl2", "Cxadr", "Phlda2")
+
+# Check the genes exist (they may have been dropped if you filtered to 3000 HVGs)
+setdiff(c(lp_genes, jzp_genes), rowData(cds)$gene_short_name)
+
+colData(cds)$scflame <- factor(colData(cds)$scflame)
+
+plot_branch_genes <- function(cds, branch_cds, genes) {
+  sub <- cds[rowData(cds)$gene_short_name %in% genes, colnames(branch_cds)]
+  p <- plot_genes_in_pseudotime(sub, color_cells_by = "scflame",
+                           min_expr = 0.05, cell_size = 0.5, ncol = 1,
+                           vertical_jitter = 0.05, horizontal_jitter = 0.5) +
+    scale_colour_manual(values = cl_cols) +
+    theme(legend.position = "none")
+  ggrastr::rasterise(p, layers = "Point", dpi = 400)
+}
+
+p_lp  <- plot_branch_genes(cds, cds_lp,  lp_genes)
+p_jzp <- plot_branch_genes(cds, cds_jzp, jzp_genes)
+
+library(patchwork)
+( p_jzp | p_lp)
+
+```
+
+
+```{r}
+p_branch_genes <- ( p_jzp | p_lp)
+ggsave("fig_branch_genes.svg", p_branch_genes, width = 140, height = 80, units = "mm", device = svglite::svglite, fix_text_size = FALSE) # make half the size
+```
+
+
+## Tempora ordering of clusters (K=10)
+
+This part is presented for K=10; the K=8 clusters merge clusters 2, 3 into one early cluster and clusters 1, 9 into one late cluster (which includes the JZP cluster).
+
+This orders the clusters using known timepoints, as well as established GO-BP pathways. 
+
+```{r tempora_setup}
+library(Tempora)
+### 
+
+cells_keep <- unlist(lapply(split(colnames(harmony_500g_matrix.su_I), harmony_500g_matrix.su_I$K10_run2),
+                            function(x) if (length(x) > 1000) sample(x, 1000) else x))
+obj_sub <- subset(harmony_500g_matrix.su_I, cells = cells_keep)
+obj_sub$tempora_cluster <- as.integer(as.character(obj_sub$K10_run2)) + 1L
+
+# sort numerically, not as character, so labels line up with the shifted IDs
+cl_ids <- sort(unique(obj_sub$tempora_cluster))
+
+obj_sub$Age_chr <- as.character(obj_sub$Age)
+tempora_obj <- ImportSeuratObject(obj_sub,
+                                  assayType = "RNA",
+                                  assaySlot = "data",
+                                  clusters = "tempora_cluster",
+                                  timepoints = "Age_chr",
+                                  cluster_labels = paste0("scF_", cl_ids - 1L),  # original scFLAME IDs
+                                  timepoint_order = c("0", "1", "4", "24", "36", "48"))
+
+
+gmt_path <- "~/Documents/PhDWork/MNBFA/placenta/Mouse_GOBP_AllPathways_noPFOCR_no_GO_iea_October_01_2026_symbol.gmt"
+
+# 1. Cluster-average expression (genes x clusters), as Tempora does
+expr <- tempora_obj@data
+md   <- tempora_obj@meta.data
+cl_ids <- sort(unique(md$Clusters))
+avg <- sapply(cl_ids, function(i)
+  Matrix::rowMeans(expr[, rownames(md)[md$Clusters == i], drop = FALSE]))
+colnames(avg) <- cl_ids
+
+library(GSEABase)
+library(GSVA)
+# 2. GSVA with the new interface
+gs <- getGmt(gmt_path)
+param <- gsvaParam(as.matrix(avg), gs, minSize = 5, maxSize = 200)
+gsva_res <- gsva(param)
+colnames(gsva_res) <- cl_ids
+
+# Drop pathways with no variation across clusters (otherwise PCA scaling fails)
+gsva_res <- gsva_res[apply(gsva_res, 1, var) > 0, ]
+
+# 3. Put the result where Tempora expects it
+tempora_obj@cluster.pathways <- gsva_res
+pca <- prcomp(t(gsva_res), scale. = TRUE, center = TRUE)
+if ("cluster.pathways.dr" %in% slotNames(tempora_obj)) tempora_obj@cluster.pathways.dr <- pca
+```
+
+
+```{r tempora_pcs}
+# --- Choose number of PCs from the scree plot, then build the trajectory ---
+screeplot(tempora_obj@cluster.pathways.dr, npcs = 25, type = "lines")
+tempora_obj <- BuildTrajectory(tempora_obj, n_pcs = 4, difference_threshold = 0.01)
+```
+
+```{r tempora_graph}
+# --- Plot ---
+orig_score <- tempora_obj@cluster.metadata$Cluster_time_score
+tempora_obj@cluster.metadata$Cluster_time_score <- as.integer(factor(orig_score))  # dense integer ranks
+
+tempora_obj <- PlotTrajectory(tempora_obj)
+
+tempora_obj@cluster.metadata$Cluster_time_score <- orig_score   # restore the real scores
+
+```
+
+```{r tempora_order}
+ordering <- data.frame(
+  scflame = as.integer(rownames(tempora_obj@cluster.metadata)) - 1L,
+  time_score = tempora_obj@cluster.metadata$Cluster_time_score
+)
+
+ordering <- ordering[order(ordering$time_score), ]
+ordering
+```
+
+```{r assign_tempora}
+prop.table(table(harmony_500g_matrix.su_I$Age, harmony_500g_matrix.su_I$K10_run2), 2)
+```
+
+```{r plot-ages}
+df <- data.frame(
+  Age     = factor(harmony_500g_matrix.su_I$Age,
+                   levels = sort(unique(as.numeric(as.character(harmony_500g_matrix.su_I$Age))))),
+  Cluster = factor(harmony_500g_matrix.su_I$K10_run2)
+)
+
+ggplot(df, aes(x = Cluster, fill = Age)) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(x = "Cluster (K10_run2)", y = "Percent of cells", fill = "Age") +
+  theme_classic()
+```
+
+
+Makes a lot of sense (the ordering). Cluster 3 is the weird one from t36. 6, 2 are t0-4 clusters.
+
+## t0 cells in Inhibit
+
+First plot all t0 cells on the Inhibit dataset.
+Put in the K=4 and Kinit=10, K=6 cluster allocations onto the Seurat object for t0.
+
+```{r}
+# load in Seurat object
+matrix.su_T0_500g_harmony_3432 <- readRDS(
+  "matrix.su_T0_500g_harmony_3432.Rds"
+)
+```
+
+
+```{r}
+scflame_K4 <- read.csv("t0_final_subbatch/scflame_alloc_eii_gmm_rep1.csv")
+matrix.su_T0_500g_harmony_3432$scflame_K4 <- scflame_K4$cluster
+
+scflame_merges <- read.csv("t0_final_subbatch/cluster_allocations_2.csv")
+matrix.su_T0_500g_harmony_3432$Kinit10_K6 <- scflame_merges$Kinit10_K6
+```
+
+# Kinit=10, K=6 (ie. most stable cluster allocations from merging down from K=10)
+```{r}
+harmony_500g_matrix.su_I$scflame_K10_subbatch <- NA_character_
+
+# Get cells shared between the full object and subset
+common_cells <- intersect(colnames(harmony_500g_matrix.su_I), colnames(matrix.su_T0_500g_harmony_3432))
+
+# Transfer the cluster labels
+harmony_500g_matrix.su_I$scflame_K10_subbatch[common_cells] <- as.character(matrix.su_T0_500g_harmony_3432$Kinit10_K6[common_cells])
+table(harmony_500g_matrix.su_I$scflame_K10_subbatch, useNA = "ifany")
+
+p1 <- DimPlot(harmony_500g_matrix.su_I, group.by = "scflame_K10_subbatch")
+p2 <- DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "scflame_K10_subbatch")
+p1 + p2
+
+```
+
+
+Cluster 4 is the differentiating cluster in this case. It actually seems really clustered in one area in this heatmap.
+
+```{r}
+
+harmony_500g_matrix.su_I$highlight_4 <- ifelse(
+  harmony_500g_matrix.su_I$scflame_K10_subbatch == "4",
+  "Cluster 4",
+  NA
+)
+cluster4_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K10_subbatch == "4")
+
+inhibit_clusters <- unlist(cluster4_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+level_order <- ordering$scflame
+
+ggplot(plot_df, aes(
+  x = factor(inhibit_cluster, level = level_order),
+  y = percent
+)) +
+  geom_col(fill = "magenta") +
+  labs(
+    x = "Inhibit cluster",
+    y = "% of scflame cluster 4 cells"
+  ) +
+  theme_classic()
+```
+
+```{r}
+100 - plot_df[plot_df$inhibit_cluster == 2, 3]
+```
+
+67.5 not in cluster 6 or 2
+Almost all in cluster 4 (more of an inbetween cluster)
+
+Now look at cluster 0 - big cluster 
+
+```{r}
+harmony_500g_matrix.su_I$highlight_0 <- ifelse(
+  harmony_500g_matrix.su_I$scflame_K10_subbatch == "0",
+  "Cluster 0",
+  NA
+)
+
+cluster0_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K10_subbatch == "0")
+
+inhibit_clusters <- unlist(cluster0_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+level_order <- ordering$scflame
+
+ggplot(plot_df, aes(
+  x = factor(inhibit_cluster, level = level_order),
+  y = percent
+)) +
+  geom_col(fill = "magenta") +
+  labs(
+    x = "Inhibit cluster",
+    y = "% of scflame cluster 0 cells"
+  ) +
+  theme_classic()
+```
+
+```{r}
+sum(plot_df[plot_df$inhibit_cluster == 6 | plot_df$inhibit_cluster == 2, 3])
+```
+
+99.04% of cells.
+
+Cluster 5 looks interesting too?
+
+
+
+```{r}
+
+harmony_500g_matrix.su_I$highlight_4 <- ifelse(
+  harmony_500g_matrix.su_I$scflame_K10_subbatch == "5",
+  "Cluster 5",
+  NA
+)
+cluster4_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K10_subbatch == "5")
+
+inhibit_clusters <- unlist(cluster4_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+level_order <- ordering$scflame
+
+ggplot(plot_df, aes(
+  x = factor(inhibit_cluster, level = level_order),
+  y = percent
+)) +
+  geom_col(fill = "magenta") +
+  labs(
+    x = "Inhibit cluster",
+    y = "% of scflame cluster 5 cells"
+  ) +
+  theme_classic()
+```
+
+```{r}
+100 - sum(plot_df[plot_df$inhibit_cluster == 2 | plot_df$inhibit_cluster == 6, 3])
+```
+
+
+Look at our t0 K=4 clusters too. 
+
+```{r}
+
+harmony_500g_matrix.su_I$highlight_4 <- ifelse(
+  harmony_500g_matrix.su_I$scflame_K10_subbatch == "5",
+  "Cluster 5",
+  NA
+)
+cluster4_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K10_subbatch == "5")
+
+inhibit_clusters <- unlist(cluster4_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+level_order <- ordering$scflame
+
+ggplot(plot_df, aes(
+  x = factor(inhibit_cluster, level = level_order),
+  y = percent
+)) +
+  geom_col(fill = "magenta") +
+  labs(
+    x = "Inhibit cluster",
+    y = "% of scflame cluster 5 cells"
+  ) +
+  theme_classic()
+```
+
+
+
+```{r}
+harmony_500g_matrix.su_I$scflame_K4_subbatch <- NA_character_
+
+# Get cells shared between the full object and subset
+common_cells <- intersect(colnames(harmony_500g_matrix.su_I), colnames(matrix.su_T0_500g_harmony_3432))
+
+# Transfer the cluster labels
+harmony_500g_matrix.su_I$scflame_K4_subbatch[common_cells] <- as.character(matrix.su_T0_500g_harmony_3432$scflame_K4[common_cells])
+
+cluster3_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K4_subbatch == "3")
+
+inhibit_clusters <- unlist(cluster3_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+100 - sum(plot_df[plot_df$inhibit_cluster == 2 | plot_df$inhibit_cluster == 6, 3])
+
+```
+
+```{r}
+cluster2_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K4_subbatch == "2")
+
+inhibit_clusters <- unlist(cluster2_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+100 - sum(plot_df[plot_df$inhibit_cluster == 2 | plot_df$inhibit_cluster == 6, 3])
+
+```
+
+```{r}
+cluster1_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K4_subbatch == "1")
+
+inhibit_clusters <- unlist(cluster1_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+100 - sum(plot_df[plot_df$inhibit_cluster == 2 | plot_df$inhibit_cluster == 6, 3])
+
+```
+
+
+```{r}
+cluster0_cells <- harmony_500g_matrix.su_I@meta.data %>%
+  filter(scflame_K4_subbatch == "0")
+
+inhibit_clusters <- unlist(cluster0_cells$K10_run2)
+
+plot_df <- as.data.frame(table(inhibit_clusters)) %>%
+  dplyr::rename(
+    inhibit_cluster = inhibit_clusters,
+    n = Freq
+  ) %>%
+  mutate(
+    percent = n / sum(n) * 100
+  )
+
+100 - sum(plot_df[plot_df$inhibit_cluster == 2 | plot_df$inhibit_cluster == 6, 3])
+
+```
+
+
+
+## Is there another problematic library batch?
+
+```{r}
+prop.table(table(harmony_500g_matrix.su_I$orig.ident,harmony_500g_matrix.su_I$K10_run2), 2) * 100
+```
+
+Cluster 3 is almost entirely observations from one library batch.
+
+```{r}
+table(harmony_500g_matrix.su_I$orig.ident,harmony_500g_matrix.su_I$K10_run2)
+```
+However the vast majority of this batch's cells are in other clusters. Maybe these cells are particularly low quality
+
+```{r}
+table(harmony_500g_matrix.su_I$orig.ident,harmony_500g_matrix.su_I$scflame)
+```
+
+
+Similar cluster with a similar number of cells from Dups_36I2_reps_N702 in the K=17 clustering too.
+
+Maybe these are just eg. doublets?
+
+
+```{r}
+# Name of the clustering column in seu@meta.data
+clustering_name <- "K10_run2"
+
+# Extract metadata
+df <- harmony_500g_matrix.su_I@meta.data
+
+# Calculate mean and median genes/UMIs per cluster
+stats <- df %>%
+  group_by(cluster = .data[[clustering_name]]) %>%
+  summarise(
+    mean_genes   = mean(nFeature_RNA, na.rm = TRUE),
+    median_genes = median(nFeature_RNA, na.rm = TRUE),
+    mean_UMIs    = mean(nCount_RNA, na.rm = TRUE),
+    median_UMIs  = median(nCount_RNA, na.rm = TRUE),
+    n_cells      = n(),
+    .groups = "drop"
+  )
+
+stats
+```
+
+
+
+```{r}
+harmony_500g_matrix.su_I[["percent.ribo"]] <- PercentageFeatureSet(harmony_500g_matrix.su_I, pattern = "^Rp[sl]")
+harmony_500g_matrix.su_I[["percent.mt"]]   <- PercentageFeatureSet(harmony_500g_matrix.su_I, pattern = "^mt-")
+VlnPlot(harmony_500g_matrix.su_I, c("percent.ribo", "percent.mt"), group.by = "K10_run2", pt.size = 0)
+```
+
+
+
+# Weird outlier t36 library batch
+
+
+```{r}
+
+lib   <- "Dups_36I2_reps_N702"
+group <- "K10_run2"   # the clustering where the outlier is cluster 3
+
+cl  <- as.character(harmony_500g_matrix.su_I@meta.data[[group]])
+lv  <- levels(factor(harmony_500g_matrix.su_I@meta.data[[group]]))
+pal <- setNames(scales::hue_pal()(length(lv)), lv)
+
+in_lib <- harmony_500g_matrix.su_I$orig.ident == lib
+harmony_500g_matrix.su_I$lib_highlight <- factor(ifelse(in_lib, cl, "other"), levels = c(lv, "other"))
+
+DimPlot(harmony_500g_matrix.su_I, reduction = "latent_merge_umap", group.by = "lib_highlight",
+        cols = c(pal, other = "grey85"), order = lv, pt.size = 0.3) +
+  ggtitle(paste(lib, "cells by", group))
+```
+
+```{r}
+lib_obj <- subset(harmony_500g_matrix.su_I, subset = orig.ident == lib)
+Idents(lib_obj) <- lib_obj@meta.data[[group]]
+
+table(Idents(lib_obj))   # check cluster sizes within the library
+
+deg_c3 <- FindMarkers(lib_obj, ident.1 = "4", ident.2 = NULL,
+                      min.pct = 0.1, logfc.threshold = 0.25)
+deg_c3 <- deg_c3[order(deg_c3$avg_log2FC, decreasing = TRUE), ]
+
+head(deg_c3[deg_c3$avg_log2FC > 0, ], 30)   # up in cluster 3
+head(deg_c3[deg_c3$avg_log2FC < 0, ], 30)   # down in cluster 3
+```
+
+## Sankey diagram (Figure E)
+
+```{r}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(ggalluvial)
+library(ggnewscale)
+library(ggrepel)
+library(patchwork)
+
+
+
+t0_col    <- "scflame_K10_subbatch"   # t0-only scFLAME labels on the Inhibit object
+inh_col   <- "K10_run2"               # Inhibit merged K = 10
+diff_cl   <- "4"                      # differentiating t0 cluster
+drop_main <- TRUE                     # leave out the dominant t0 cluster 0
+main_cl   <- "0"
+primed    <- "5"                      # all-ages cluster
+technical <- "4"                      # single-library cluster
+tempora   <- c("3", "7", "2", "5", "6", "4", "8", "1", "9", "0")
+
+COL_DIFF <- "#08519C"
+CAT_COLS <- c("Stem-like" = "#BEBADA", "All ages" = "#8DD3C7",
+              "Late" = "#FDB462", "Technical" = "grey80")
+txt <- 5.05 / .pt
+
+## ── Helpers ────────────────────────────────────────────────────────────────
+early_clusters <- function(lab, age, thr = 0.5) {
+  p <- tapply(age %in% c(0, 1, 4), lab, mean)
+  names(p)[p > thr]
+}
+
+pct_late <- function(t0_lab, inh_lab, age, diff_cl,
+                     nuisance = character(), early = NULL) {
+  if (is.null(early)) early <- early_clusters(inh_lab, age)
+  keep <- !is.na(t0_lab) & t0_lab == diff_cl
+  100 * mean(!(inh_lab[keep] %in% c(early, nuisance)))
+}
+
+## ── Paper t0 labels onto the Inhibit harmony_500g_matrix.su_Iect (for the bar plot) ────────────
+t0_harmony_500g_matrix.su_I <- matrix.su_T0_500g_harmony_3432
+harmony_500g_matrix.su_I$paper_t0_cluster <- NA_character_
+common <- intersect(colnames(harmony_500g_matrix.su_I), colnames(t0_harmony_500g_matrix.su_I))
+stopifnot(length(common) == ncol(t0_harmony_500g_matrix.su_I))
+harmony_500g_matrix.su_I$paper_t0_cluster[common] <- as.character(t0_harmony_500g_matrix.su_I$SCT_snn_res.0.4[common])
+
+md <- harmony_500g_matrix.su_I@meta.data
+
+## ── Sankey data ────────────────────────────────────────────────────────────
+early <- early_clusters(as.character(md[[inh_col]]), md$Age)
+stopifnot(identical(sort(early), sort(c("2", "3", "7"))))   # sanity check
+
+sankey_df <- md %>%
+  filter(!is.na(.data[[t0_col]])) %>%
+  transmute(t0  = as.character(.data[[t0_col]]),
+            inh = as.character(.data[[inh_col]])) %>%
+  { if (drop_main) filter(., t0 != main_cl) else . } %>%
+  dplyr::count(t0, inh)
+
+late <- setdiff(unique(sankey_df$inh), c(early, primed, technical))
+
+# Inhibit order: grouped by category, Tempora order within each group
+present <- tempora[tempora %in% sankey_df$inh]
+inh_lv  <- c(present[present %in% early],
+             present[present %in% primed],
+             present[present %in% late],
+             present[present %in% technical])
+t0_lv   <- paste0("t0-", sort(unique(sankey_df$t0)))
+
+## ── Colours: t0 clusters shaded by % outside stem-like clusters ───────────
+pct_out <- sankey_df %>%
+  group_by(t0) %>%
+  summarise(pct = 100 * sum(n[inh %in% c(primed, late)]) / sum(n), .groups = "drop")
+
+others <- pct_out %>% filter(t0 != diff_cl)
+ramp   <- colorRampPalette(c("#EEF4FA", "#A6C8E8"))(100)
+idx    <- 1 + round(99 * scales::rescale(others$pct, from = c(0, max(others$pct))))
+
+t0_fill <- c(setNames(ramp[idx], paste0("t0-", others$t0)),
+             setNames(COL_DIFF, paste0("t0-", diff_cl)))
+fill_vals <- c(t0_fill, CAT_COLS)
+
+strat_lab <- c(setNames(paste0(pct_out$t0, "\n", round(pct_out$pct), "%"),
+                        paste0("t0-", pct_out$t0)),
+               setNames(inh_lv, inh_lv))
+
+lodes <- sankey_df %>%
+  mutate(src = paste0("t0-", t0), t0 = src) %>%
+  to_lodes_form(axes = c("t0", "inh"), key = "axis",
+                value = "stratum", id = "alluvium") %>%
+  mutate(
+    stratum = factor(stratum, levels = c(t0_lv, inh_lv)),
+    axis    = factor(axis, levels = c("t0", "inh"),
+                     labels = c("t0 clusters\n(t0-only fit)",
+                                "Inhibit clusters\n(t0 cells only)")),
+    sfill   = case_when(
+      grepl("^t0-", stratum)  ~ as.character(stratum),
+      stratum %in% technical  ~ "Technical",
+      stratum %in% primed     ~ "All ages",
+      stratum %in% early      ~ "Stem-like",
+      TRUE                    ~ "Late")
+  )
+```
+
+```{r}
+# ── Sankey plot ─────────────────────────────────────────────────────────────
+txt <- 5.05 / .pt
+w <- 0.16
+diff_src <- paste0("t0-", diff_cl)
+
+p_sankey <- ggplot(lodes, aes(x = axis, stratum = stratum,
+                              alluvium = alluvium, y = n)) +
+  geom_alluvium(aes(fill = ifelse(src == diff_src, NA, src)),
+                alpha = 0.6, width = w, colour = NA, curve_type = "sigmoid") +
+  geom_alluvium(aes(fill = ifelse(src == diff_src, src, NA)),
+                alpha = 0.95, width = w, colour = NA, curve_type = "sigmoid") +
+  geom_stratum(aes(fill = sfill), width = w, colour = "white", linewidth = 0.2) +
+  geom_text(stat = "stratum",
+            aes(label  = ifelse(after_stat(count) >= 15,
+                                strat_lab[as.character(after_stat(stratum))], ""),
+                colour = ifelse(as.character(after_stat(stratum)) == diff_src,
+                                "white", "black")),
+            size = txt, lineheight = 0.9) +
+  scale_colour_identity() +
+  scale_fill_manual(values = fill_vals, breaks = names(CAT_COLS),
+                    name = NULL, na.value = NA) +
+  scale_x_discrete(expand = c(0.15, 0.15)) +
+  labs(x = NULL, y = "Cells") +
+  theme_classic(base_size = 5.1) +
+  theme(axis.line.x       = element_blank(),
+        axis.ticks.x      = element_blank(),
+        axis.text         = element_text(size = 5.05, colour = "black"),
+        axis.line         = element_line(linewidth = 0.2),
+        axis.ticks        = element_line(linewidth = 0.2),
+        legend.position   = "top",
+        legend.text       = element_text(size = 5),
+        legend.key.size   = unit(2, "mm"),
+        legend.margin     = margin(0, 0, 0, 0),
+        legend.box.margin = margin(0, 0, -4, 0),
+        plot.margin       = margin(2, 2, 2, 2))
+
+## ── Bar plot ───────────────────────────────────────────────────────────────
+paper_early <- c("9", "16", "11", "5", "1", "15")
+
+bar_df <- tibble(
+  method = factor(c("Original", "scFLAME"), levels = c("Original", "scFLAME")),
+  pct = c(
+    pct_late(md$paper_t0_cluster, as.character(md$SCT_snn_res.0.8), md$Age,
+             diff_cl = "2", early = paper_early),
+    pct_late(md[[t0_col]], as.character(md[[inh_col]]), md$Age,
+             diff_cl, nuisance = technical)
+  )
+)
+bar_df
+
+p_bar <- ggplot(bar_df, aes(method, pct, fill = method)) +
+  geom_col(width = 0.6) +
+  geom_text(aes(label = paste0(round(pct), "%")), vjust = -0.5, size = txt) +
+  scale_fill_manual(values = c(Original = "grey70", scFLAME = COL_DIFF), guide = "none") +
+  scale_y_continuous(limits = c(0, 100), expand = c(0, 0)) +
+  labs(x = NULL, y = "Differentiating t0 cells\noutside stem-like clusters (%)") +
+  theme_classic(base_size = 5.3) +
+  theme(axis.text   = element_text(size = 5.3, colour = "black"),
+        axis.line   = element_line(linewidth = 0.2),
+        axis.ticks  = element_line(linewidth = 0.2),
+        plot.margin = margin(2, 2, 2, 6))
+
+## ── Combine and save ───────────────────────────────────────────────────────
+p_e <- p_sankey + p_bar + plot_layout(widths = c(3, 1))
+p_e
+
+ggsave("fig_t0_sankey.pdf", p_e, width = 85, height = 51, units = "mm",
+       device = cairo_pdf)
+```
+
+
+```{r}
+library(eulerr)
+
+t0_md <- md %>% filter(Age == 0, !is.na(scflame_K10_subbatch))
+cells <- rownames(t0_md)
+
+sets <- list(
+  "scFLAME t0\nc4"     = cells[t0_md$scflame_K10_subbatch == "4"],
+  "Original t0\nc2"    = cells[t0_md$paper_t0_cluster == "2"],
+  "Inhibit c5\n(t0 cells)" = cells[t0_md$K10_run2 == "5"]
+)
+
+# exact overlaps for the text
+table(scFLAME_4 = t0_md$scflame_K10_subbatch == "4",
+      Original_2 = t0_md$paper_t0_cluster == "2")
+length(Reduce(intersect, sets))      # cells in all three
+
+fit <- euler(sets, shape = "ellipse")
+
+pdf("fig_t0_euler.pdf", width = 45 / 25.4, height = 45 / 25.4)
+plot(fit,
+     fills      = list(fill = c("#08519C", "grey75", "#8DD3C7"), alpha = 0.55),
+     edges      = list(lwd = 0.4),
+     labels     = list(fontsize = 5.1),
+     quantities = list(fontsize = 5.1))
+dev.off()
+```
+
+```{r}
+grid <- expand.grid(t0 = c("paper", "scflame"), inh = c("paper", "scflame"))
+t0_cols  <- c(paper = "paper_t0_cluster", scflame = "scflame_K10_subbatch")
+t0_diff  <- c(paper = "2", scflame = "4")
+inh_cols <- c(paper = "SCT_snn_res.0.8", scflame = "K10_run2")
+
+grid$pct <- mapply(function(t, i) {
+  early <- if (i == "paper") paper_early else NULL
+  nuis  <- if (i == "scflame") technical else character()
+  pct_late(md[[t0_cols[t]]], md[[inh_cols[i]]], md$Age,
+           diff_cl = t0_diff[t], nuisance = nuis, early = early)
+}, grid$t0, grid$inh)
+grid
+```
+
+```{r}
+DefaultAssay(harmony_500g_matrix.su_I) <- "RNA"
+harmony_500g_matrix.su_I <- NormalizeData(harmony_500g_matrix.su_I)
+
+# x: differentiating t0 cells vs other t0 cells (t0 data only)
+t0 <- subset(harmony_500g_matrix.su_I, subset = Age == 0 & !is.na(scflame_K10_subbatch))
+Idents(t0) <- "scflame_K10_subbatch"
+fx <- FoldChange(t0, ident.1 = "4")
+
+# y: Inhibit cluster 5 vs stem-like clusters, t0 cells left out
+inh <- subset(harmony_500g_matrix.su_I, subset = Age != 0)
+Idents(inh) <- "K10_run2"
+fy <- FoldChange(inh, ident.1 = "5", ident.2 = c("2", "3", "7"))
+
+genes <- intersect(rownames(fx), rownames(fy))
+keep  <- genes[pmax(fx[genes, "pct.1"], fx[genes, "pct.2"]) > 0.1 &
+               pmax(fy[genes, "pct.1"], fy[genes, "pct.2"]) > 0.1]   # drop barely-detected genes
+
+sc <- tibble(gene = keep, x = fx[keep, "avg_log2FC"], y = fy[keep, "avg_log2FC"])
+rho <- cor(sc$x, sc$y, method = "spearman")
+```
+
+```{r}
+primed_genes <- c("Krt18", "Rhox6", "Rhox9", "Lgals3")
+stem_genes   <- c("Elf5", "Esrrb", "Cdx2", "Eomes", "Tead4", "Sox2", "Gm1673")
+
+setdiff(c(primed_genes, stem_genes), sc$gene)   # check none were filtered out
+
+lab <- sc %>%
+  filter(gene %in% c(primed_genes, stem_genes)) %>%
+  mutate(set   = ifelse(gene %in% primed_genes, "Primed (original study)", "Stem (original study)"),
+         label = ifelse(gene == "Gm1673", "Nicol1", gene))
+
+p_f2 <- ggplot(sc, aes(x, y)) +
+  geom_hline(yintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_vline(xintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 0.28, alpha = 0.35, colour = "grey65") +
+  geom_point(data = lab, aes(colour = set), size = 0.9) +
+  geom_text_repel(data = lab, aes(label = label, colour = set),
+                  size = 5 / .pt, segment.size = 0.15, min.segment.length = 0,
+                  max.overlaps = Inf, show.legend = FALSE) +
+  scale_colour_manual(values = c("Primed (original study)" = "#08519C",
+                                 "Stem (original study)"   = "#C2410C"), name = NULL) +
+  annotate("text", x = Inf, y = -Inf, hjust = 1.1, vjust = -0.6, size = 5.5 / .pt,
+           label = sprintf("rho == %.2f", rho), parse = TRUE) +
+  labs(x = "log2FC, t0 cluster 4\nvs other t0 cells",
+       y = "log2FC, Inhibit cluster 5\nvs stem-like clusters (no t0)") +
+  theme_classic(base_size = 5) +
+  theme(axis.text       = element_text(size = 5, colour = "black"),
+        axis.line       = element_line(linewidth = 0.2),
+        axis.ticks      = element_line(linewidth = 0.2),
+        legend.position = "top",
+        legend.text     = element_text(size = 5),
+        legend.key.size = unit(2, "mm"),
+        legend.margin   = margin(0, 0, -4, 0))
+p_f2
+ggsave("fig_gene_scatter_f2.pdf", p_f2, width = 47, height = 40, units = "mm")
+```
+
+
+```{r}
+fisher.test(matrix(c(57, 60, 12, 3303), nrow = 2))
+```
+
+```{r}
+fx <- FoldChange(t0, ident.1 = "4")
+Idents(harmony_500g_matrix.su_I) <- "K10_run2"
+fy <- FoldChange(harmony_500g_matrix.su_I, ident.1 = "5", ident.2 = c("2", "3", "7"))
+
+genes <- intersect(rownames(fx), rownames(fy))
+keep  <- genes[pmax(fx[genes, "pct.1"], fx[genes, "pct.2"]) > 0.1 &
+               pmax(fy[genes, "pct.1"], fy[genes, "pct.2"]) > 0.1]   # drop barely-detected genes
+
+sc <- tibble(gene = keep, x = fx[keep, "avg_log2FC"], y = fy[keep, "avg_log2FC"])
+rho <- cor(sc$x, sc$y, method = "spearman")
+```
+
+
+
+```{r}
+primed_genes <- c("Krt18", "Rhox6", "Rhox9", "Lgals3")
+stem_genes   <- c("Elf5", "Esrrb", "Cdx2", "Eomes", "Tead4", "Sox2", "Gm1673")
+
+setdiff(c(primed_genes, stem_genes), sc$gene)   # check none were filtered out
+
+lab <- sc %>%
+  filter(gene %in% c(primed_genes, stem_genes)) %>%
+  mutate(set   = ifelse(gene %in% primed_genes, "Primed (original study)", "Stem (original study)"),
+         label = ifelse(gene == "Gm1673", "Nicol1", gene))
+
+p_f2_witht0 <- ggplot(sc, aes(x, y)) +
+  geom_hline(yintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_vline(xintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 0.28, alpha = 0.35, colour = "grey65") +
+  geom_point(data = lab, aes(colour = set), size = 0.9) +
+  geom_text_repel(data = lab, aes(label = label, colour = set),
+                  size = 5 / .pt, segment.size = 0.15, min.segment.length = 0,
+                  max.overlaps = Inf, show.legend = FALSE) +
+  scale_colour_manual(values = c("Primed (original study)" = "#08519C",
+                                 "Stem (original study)"   = "#C2410C"), name = NULL) +
+  annotate("text", x = Inf, y = -Inf, hjust = 1.1, vjust = -0.6, size = 5.5 / .pt,
+           label = sprintf("rho == %.2f", rho), parse = TRUE) +
+  labs(x = "log2FC, t0 cluster 4\nvs other t0 cells",
+       y = "log2FC, Inhibit cluster 5\nvs stem-like clusters (with t0)") +
+  theme_classic(base_size = 5) +
+  theme(axis.text       = element_text(size = 5, colour = "black"),
+        axis.line       = element_line(linewidth = 0.2),
+        axis.ticks      = element_line(linewidth = 0.2),
+        legend.position = "top",
+        legend.text     = element_text(size = 5),
+        legend.key.size = unit(2, "mm"),
+        legend.margin   = margin(0, 0, -4, 0))
+p_f2_witht0
+ggsave("fig_gene_scatter_f2_witht0.pdf", p_f2_witht0, width = 47, height = 40, units = "mm")
+```
+
+
+
+```{r}
+fx <- FoldChange(t0, ident.1 = "5")
+
+fy <- FoldChange(harmony_500g_matrix.su_I, ident.1 = "8", ident.2 = c("2", "3", "7"))
+
+genes <- intersect(rownames(fx), rownames(fy))
+keep  <- genes[pmax(fx[genes, "pct.1"], fx[genes, "pct.2"]) > 0.1 &
+               pmax(fy[genes, "pct.1"], fy[genes, "pct.2"]) > 0.1]   # drop barely-detected genes
+
+sc <- tibble(gene = keep, x = fx[keep, "avg_log2FC"], y = fy[keep, "avg_log2FC"])
+rho <- cor(sc$x, sc$y, method = "spearman")
+```
+
+
+```{r}
+primed_genes <- c("Lgals3", "Sct", "Gjb5", "Ndrg1")
+stem_genes   <- c("Elf5", "Esrrb", "Cdx2", "Eomes", "Tead4", "Sox2", "Gm1673")
+
+setdiff(c(primed_genes, stem_genes), sc$gene)   # check none were filtered out
+
+lab <- sc %>%
+  filter(gene %in% c(primed_genes, stem_genes)) %>%
+  mutate(set   = ifelse(gene %in% primed_genes, "Primed", "Stem (original study)"),
+         label = ifelse(gene == "Gm1673", "Nicol1", gene))
+
+p_c8c5 <- ggplot(sc, aes(x, y)) +
+  geom_hline(yintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_vline(xintercept = 0, linewidth = 0.2, linetype = "dashed", colour = "grey60") +
+  geom_point(size = 0.28, alpha = 0.35, colour = "grey65") +
+  geom_point(data = lab, aes(colour = set), size = 0.9) +
+  geom_text_repel(data = lab, aes(label = label, colour = set),
+                  size = 5 / .pt, segment.size = 0.15, min.segment.length = 0,
+                  max.overlaps = Inf, show.legend = FALSE) +
+  scale_colour_manual(values = c("Primed" = "#08519C",
+                                 "Stem (original study)"   = "#C2410C"), name = NULL) +
+  annotate("text", x = Inf, y = -Inf, hjust = 1.1, vjust = -0.6, size = 5.5 / .pt,
+           label = sprintf("rho == %.2f", rho), parse = TRUE) +
+  labs(x = "log2FC, t0 cluster 5\nvs other t0 cells",
+       y = "log2FC, Inhibit cluster 8\nvs stem-like clusters (no t0)") +
+  theme_classic(base_size = 5) +
+  theme(axis.text       = element_text(size = 5, colour = "black"),
+        axis.line       = element_line(linewidth = 0.2),
+        axis.ticks      = element_line(linewidth = 0.2),
+        legend.position = "top",
+        legend.text     = element_text(size = 5),
+        legend.key.size = unit(2, "mm"),
+        legend.margin   = margin(0, 0, -4, 0))
+p_c8c5
+ggsave("fig_gene_scatter_c8c5.pdf", p_c8c5, width = 47, height = 40, units = "mm")
+```
+
+
+```{r tsc-umaps, fig.width = 4.3, fig.height = 4.2}
+library(ggplot2); library(ggrastr); library(ggrepel); library(patchwork); library(dplyr)
+
+## ── Settings ───────────────────────────────────────────────────────────────
+obj         <- harmony_500g_matrix.su_I
+scflame_red <- "latent_merge_umap"   # scFLAME UMAP
+orig_red    <- "umap"                # original study's UMAP: check Reductions(obj)
+
+age_cols <- c("0"  = "#77AADD",   # light blue
+              "1"  = "#99DDFF",   # pale cyan
+              "4"  = "#EEDD88",   # light gold (not pure yellow — has enough saturation to read)
+              "24" = "#EE8866",   # light terracotta/orange
+              "36" = "#BBCC33",   # light pink
+              "48" = "#FFAABB")   # light olive-green
+
+t0_cols <- c("0" = "#C6DBEF",   # main stem-like t0 cluster, kept pale
+             "1" = "#52A552",
+             "2" = "#E8A838",
+             "3" = "#9B6BB5",
+             "4" = "#08519C",   # differentiating t0 cluster
+             "5" = "#D81B60")
+
+cl_cols <- c("0" = "#9467BD",   # LP       (purple)
+             "1" = "#FF7F0E",   # late     (orange)
+             "2" = "#1F77B4",   # stem-like (blue)
+             "3" = "#E377C2",   # stem-like (pink)
+             "4" = "grey70",    # technical
+             "5" = "#BCBD22",   # all ages (olive)
+             "6" = "#8C564B",   # late     (brown)
+             "7" = "#2CA02C",   # stem-like (green)
+             "8" = "#D62728",   # late     (red)
+             "9" = "#17BECF")   # JZP      (cyan)
+
+## ── Data ───────────────────────────────────────────────────────────────────
+md     <- obj@meta.data
+emb_sc <- Embeddings(obj, scflame_red)[rownames(md), 1:2]
+emb_or <- Embeddings(obj, orig_red)[rownames(md), 1:2]
+
+umap_df <- tibble(
+  cell = rownames(md),
+  sc1 = emb_sc[, 1], sc2 = emb_sc[, 2],
+  or1 = emb_or[, 1], or2 = emb_or[, 2],
+  k10  = as.character(md$K10_run2),
+  age  = factor(as.character(md$Age), levels = names(age_cols)),
+  t0k6 = as.character(md$scflame_K10_subbatch)   # NA for cells outside t0
+)
+
+## Median position of each group, for on-plot labels
+label_pos <- function(df, x, y, group) {
+  df %>%
+    filter(!is.na(.data[[group]])) %>%
+    group_by(lab = .data[[group]]) %>%
+    summarise(x = median(.data[[x]]), y = median(.data[[y]]), .groups = "drop")
+}
+
+## ── Shared style ───────────────────────────────────────────────────────────
+theme_umap <- theme_classic(base_size = 5.5) +
+  theme(
+    panel.border = element_blank(),
+    axis.line        = element_blank(),
+    axis.ticks       = element_blank(),
+    axis.text        = element_blank(),
+    axis.title       = element_blank(),
+    plot.title       = element_text(size = 5.5, hjust = 0.5),
+    legend.text      = element_text(size = 5),
+    legend.title     = element_text(size = 5),
+    legend.key.size  = unit(2, "mm"),
+    legend.margin    = margin(0, 0, 0, 0),
+    plot.margin      = margin(1, 1, 2, 2)
+  )
+
+pt_layer <- function(data, ...) {
+  geom_point_rast(data = data, ..., size = 0.13, alpha = 0.5, stroke = 0, raster.dpi = 600)
+}
+
+text_labels <- function(labs, cols) {
+  geom_text_repel(data = labs, aes(x, y, label = lab, colour = lab),
+                  inherit.aes = FALSE, fontface = "bold", size = 5.15 / .pt,
+                  bg.color = "white", bg.r = 0.12, seed = 1,
+                  max.overlaps = Inf, show.legend = FALSE)
+}
+
+## ── a: scFLAME UMAP, K = 10 clusters ───────────────────────────────────────
+p_a <- ggplot() +
+  pt_layer(umap_df, aes(sc1, sc2, colour = k10)) +
+  text_labels(label_pos(umap_df, "sc1", "sc2", "k10")) +
+  scale_colour_manual(values = cl_cols, guide = "none") +
+  ggtitle("scFLAME clusters (K = 10)") + theme_umap
+
+## ── b: original UMAP, coloured by the same K = 10 clusters ─────────────────
+p_b <- ggplot() +
+  pt_layer(umap_df, aes(or1, or2, colour = k10)) +
+  text_labels(label_pos(umap_df, "or1", "or2", "k10")) +
+  scale_colour_manual(values = cl_cols, guide = "none") +
+  ggtitle("Original UMAP, scFLAME clusters") + theme_umap
+
+## ── c: scFLAME UMAP, sampling time ─────────────────────────────────────────
+p_c <- ggplot() +
+  pt_layer(umap_df, aes(sc1, sc2, colour = age)) +
+  scale_colour_manual(values = age_cols, name = "Age (h)",
+                      guide = guide_legend(override.aes = list(size = 1.5, alpha = 1))) +
+  ggtitle("Sampling time") + theme_umap +
+  theme(legend.position = "bottom",
+        legend.box.spacing = unit(0.5, "mm"))
+
+## ── d: scFLAME UMAP, t0-only clusters highlighted ──────────────────────────
+t0_df   <- umap_df %>% filter(!is.na(t0k6))
+rest_df <- umap_df %>% filter(is.na(t0k6))
+
+p_d <- ggplot() +
+  geom_point_rast(data = rest_df, aes(sc1, sc2), colour = "grey90",
+                  size = 0.13, stroke = 0, raster.dpi = 600) +
+  pt_layer(t0_df, aes(sc1, sc2, colour = t0k6), size = 0.3, alpha = 0.9) +
+  text_labels(label_pos(t0_df, "sc1", "sc2", "t0k6")) +
+  scale_colour_manual(values = t0_cols, guide = "none") +
+  ggtitle("t0 cells, t0-only clusters (K = 6)") + theme_umap
+
+axis_arrows <- function(df, x, y, lab = "UMAP", frac = 0.12) {
+  xr <- range(df[[x]]); yr <- range(df[[y]])
+  x0 <- xr[1] - 0.02 * diff(xr); y0 <- yr[1] - 0.02 * diff(yr)
+  ar <- arrow(length = unit(0.7, "mm"), type = "closed")
+  list(
+    annotate("segment", x = x0, xend = x0 + frac * diff(xr), y = y0, yend = y0,
+             linewidth = 0.25, arrow = ar),
+    annotate("segment", x = x0, xend = x0, y = y0, yend = y0 + frac * diff(yr),
+             linewidth = 0.25, arrow = ar),
+    annotate("text", x = x0, y = y0 - 0.03 * diff(yr), label = paste0(lab, "1"),
+             hjust = 0, vjust = 1, size = 4.5 / .pt),
+    annotate("text", x = x0 - 0.03 * diff(xr), y = y0, label = paste0(lab, "2"),
+             angle = 90, hjust = 0, vjust = 0, size = 4.5 / .pt),
+    coord_cartesian(clip = "off")
+  )
+}
+
+p_a <- p_a + axis_arrows(umap_df, "sc1", "sc2", "scF UMAP") + ggtitle("Clusters")
+p_b <- p_b + axis_arrows(umap_df, "or1", "or2", "PCA UMAP")     + ggtitle("Clusters")
+p_c <- p_c + axis_arrows(umap_df, "sc1", "sc2", "scF UMAP") + ggtitle("Age")
+p_d <- p_d + axis_arrows(umap_df, "sc1", "sc2", "scF UMAP") + ggtitle("t0 clusters")
+
+p_umaps <- ((p_a | p_b) / (p_c | p_d)) & theme(legend.position = "bottom")
+p_umaps
+
+ggsave("tsc_umaps.svg", p_umaps, width = 53, height = 65, units = "mm",
+       device = svglite::svglite, fix_text_size = FALSE)
+```
+
+```{r supp-resolution-umaps}
+library(Polychrome)
+
+## ── Settings: edit column names to match your metadata ────────────────────
+col_k25   <- "K25_run2"        # merge run 2, before merging
+col_k17   <- "K17_run2"
+col_k8    <- "K8_run2"
+col_batch <- "Batch"
+col_paper <- "SCT_snn_res.0.8"    # original study's Inhibit clusters
+
+md <- harmony_500g_matrix.su_I@meta.data
+umap_df$k25   <- as.character(md[[col_k25]])
+umap_df$k17   <- as.character(md[[col_k17]])
+umap_df$k8    <- as.character(md[[col_k8]])
+umap_df$batch <- as.character(md[[col_batch]])
+umap_df$paper <- as.character(md[[col_paper]])
+
+## ── Distinct colours for any number of clusters (up to 34) ────────────────
+distinct_cols <- function(v) {
+  v  <- as.character(v)
+  lv <- names(sort(table(v), decreasing = TRUE))      # largest clusters first
+
+  pool <- unname(Polychrome::palette36.colors(36))[-(1:2)]   # drop the two greys
+  neon <- c("#FE00FA", "#16FF32", "#1CFFCE", "#FC1CBF", "#FA0087", "#AAF400", "#2ED9FF")
+  pool <- c(setdiff(pool, neon), intersect(pool, neon))      # neon colours last
+
+  stopifnot(length(lv) <= length(pool))
+  setNames(pool[seq_along(lv)], lv)
+}
+
+## ── One panel ──────────────────────────────────────────────────────────────
+res_panel <- function(colour, title, labels = TRUE, legend = FALSE) {
+  cols <- distinct_cols(umap_df[[colour]])
+  p <- ggplot() +
+    pt_layer(umap_df, aes(sc1, sc2, colour = .data[[colour]])) +
+    scale_colour_manual(values = cols, name = NULL,
+                        guide = if (legend) guide_legend(nrow = 2,
+                                  override.aes = list(size = 1.5, alpha = 1)) else "none") +
+    axis_arrows(umap_df, "sc1", "sc2", "scF UMAP") +
+    ggtitle(title) + theme_umap
+  if (labels) p <- p + text_labels(label_pos(umap_df, "sc1", "sc2", colour))
+  if (legend) p <- p + theme(legend.position = "bottom")
+  p
+}
+
+s_a <- res_panel("k25",   "K = 25")
+s_b <- res_panel("k17",   "K = 17")
+s_c <- res_panel("k8",    "K = 8")
+s_d <- res_panel("batch", "Batch", labels = FALSE, legend = TRUE)
+s_e <- res_panel("paper", "Orig. clusters")
+
+p_res <- s_a | s_b | s_c | s_d | s_e
+p_res
+
+ggsave("supp_resolution_umaps.svg", p_res, width = 180, height = 45, units = "mm",
+       device = svglite::svglite, fix_text_size = FALSE)
+```
+
+
+
+
+```{r fig-a-setup}
+scflame_t0_batch <- read.csv("t0_final_batch/scflame_alloc_eii_gmm_rep3.csv")
+matrix.su_T0_500g_harmony_3432$scflame_batch <- scflame_t0_batch$cluster
+
+latent_batch <- read.csv("t0_final_batch/scflame_latents_eii_gmm_rep3.csv")
+# Give the latent dimensions sensible names
+latent_batch <- as.matrix(latent_batch)
+colnames(latent_batch) <- paste0("latent_", seq_len(ncol(latent_batch)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_batch) <- colnames(matrix.su_T0_500g_harmony_3432)
+
+# Add it to the Seurat object
+matrix.su_T0_500g_harmony_3432[["latent_batch"]] <- CreateDimReducObject(
+  embeddings = latent_batch,
+  key = "LATENTSCFLAMEBATCH_",
+  assay = DefaultAssay(matrix.su_T0_500g_harmony_3432)
+)
+
+matrix.su_T0_500g_harmony_3432 <- RunUMAP(
+  matrix.su_T0_500g_harmony_3432,
+  reduction = "latent_batch",
+  dims = 1:ncol(latent_batch),
+  reduction.name = "latent_batch_umap"
+)
+
+latent_K10_subbatch <- read.csv("t0_final_subbatch/scflame_latents_2_Kinit_10.csv")
+# Give the latent dimensions sensible names
+latent_K10_subbatch <- as.matrix(latent_K10_subbatch)
+colnames(latent_K10_subbatch) <- paste0("latent_", seq_len(ncol(latent_K10_subbatch)))
+
+rownames(latent_K10_subbatch) <- colnames(matrix.su_T0_500g_harmony_3432)
+
+# Add it to the Seurat object
+matrix.su_T0_500g_harmony_3432[["latent_K10_subbatch"]] <- CreateDimReducObject(
+  embeddings = latent_K10_subbatch,
+  key = "LATENTK4_",
+  assay = DefaultAssay(matrix.su_T0_500g_harmony_3432)
+)
+
+matrix.su_T0_500g_harmony_3432 <- RunUMAP(
+  matrix.su_T0_500g_harmony_3432,
+  reduction = "latent_K10_subbatch",
+  dims = 1:ncol(latent_K10_subbatch),
+  reduction.name = "latent_K10_subbatch_umap"
+)
+
+scflame_merges <- read.csv("t0_final_subbatch/cluster_allocations_2.csv")
+matrix.su_T0_500g_harmony_3432$Kinit10_K10 <- scflame_merges$Kinit10_K10
+matrix.su_T0_500g_harmony_3432$Kinit10_K6 <- scflame_merges$Kinit10_K6
+
+```
+
+```{r fig-a}
+t0_obj      <- matrix.su_T0_500g_harmony_3432
+red_sub     <- "latent_K10_subbatch_umap"   # scFLAME UMAP, corrected for orig.ident
+red_batch   <- "latent_batch_umap"      # scFLAME UMAP, corrected for Batch
+red_orig    <- "umap"                   # original study's UMAP
+
+col_k6      <- "Kinit10_K6"             # scFLAME t0 clusters (orig.ident-corrected)
+col_paper   <- "SCT_snn_res.0.4"        # original study's t0 clusters
+col_k_batch <- "scflame_batch"          # scFLAME clusters from the Batch-corrected fit
+col_batch   <- "Batch"
+col_sub     <- "orig.ident"
+
+## ── Palettes ───────────────────────────────────────────────────────────────
+# Paper colours chosen to match their scFLAME counterparts:
+# paper 2 ~ scFLAME 4 (differentiating), paper 1 ~ scFLAME 5, paper 0 ~ scFLAME 0
+paper_cols <- c("0" = "#C6DBEF", "1" = "#D81B60", "2" = "#08519C", "3" = "#E8A838")
+
+qual_pal <- c("#4A90D9", "#E05A2B", "#52A552", "#9B6BB5", "#E8A838",
+              "#D4636B", "#4DB6AC", "#56B4E9", "#D81B60", "#8C564B")
+pal_for  <- function(v) {
+  lv <- sort(unique(as.character(v)))
+  setNames(colorRampPalette(qual_pal)(max(length(lv), 2))[seq_along(lv)], lv)
+}
+
+## ── Data ───────────────────────────────────────────────────────────────────
+md0 <- t0_obj@meta.data
+get_emb <- function(red) Embeddings(t0_obj, red)[rownames(md0), 1:2]
+
+t0_umap <- tibble(
+  cell   = rownames(md0),
+  sub1   = get_emb(red_sub)[, 1],   sub2   = get_emb(red_sub)[, 2],
+  bat1   = get_emb(red_batch)[, 1], bat2   = get_emb(red_batch)[, 2],
+  ori1   = get_emb(red_orig)[, 1],  ori2   = get_emb(red_orig)[, 2],
+  k6     = as.character(md0[[col_k6]]),
+  paper  = as.character(md0[[col_paper]]),
+  kbatch = as.character(md0[[col_k_batch]]),
+  batch  = as.character(md0[[col_batch]]),
+  sub    = as.character(md0[[col_sub]])
+)
+
+## ── One panel ──────────────────────────────────────────────────────────────
+t0_panel <- function(x, y, colour, cols, title, arrow_lab = "UMAP",
+                     labels = TRUE, legend = FALSE) {
+  p <- ggplot() +
+    pt_layer(t0_umap, aes(.data[[x]], .data[[y]], colour = .data[[colour]]),
+             size = 0.4, alpha = 0.8) +
+    scale_colour_manual(values = cols, name = NULL,
+                        guide = if (legend) guide_legend(ncol = 1,
+                                  override.aes = list(size = 1.5, alpha = 1)) else "none") +
+    axis_arrows(t0_umap, x, y, arrow_lab) +
+    ggtitle(title) + theme_umap
+  if (labels) p <- p + text_labels(label_pos(t0_umap, x, y, colour))
+  if (legend) p <- p + theme(legend.position = "right")
+  p
+}
+
+## ── Main figure: t0 in the scFLAME latent space ────────────────────────────
+p_t0_scf   <- t0_panel("sub1", "sub2", "k6",    t0_cols,    "scFLAME clusters")
+p_t0_paper <- t0_panel("sub1", "sub2", "paper", paper_cols, "Original clusters")
+
+p_t0_main <- p_t0_scf | p_t0_paper
+ggsave("t0_umaps_main.svg", p_t0_main, width = 60, height = 33, units = "mm",
+       device = svglite::svglite, fix_text_size = FALSE)
+
+## ── Supplement ─────────────────────────────────────────────────────────────
+s_a <- t0_panel("ori1", "ori2", "k6",     t0_cols,                 "scFLAME clusters",  "PCA UMAP")
+s_b <- t0_panel("sub1", "sub2", "batch",  pal_for(t0_umap$batch),  "Batch",     labels = FALSE, legend = TRUE)
+s_c <- t0_panel("sub1", "sub2", "sub",    pal_for(t0_umap$sub),    "Library",   labels = FALSE, legend = TRUE)
+s_d <- t0_panel("bat1", "bat2", "kbatch", pal_for(t0_umap$kbatch), "scFLAME clusters")
+s_e <- t0_panel("bat1", "bat2", "batch",  pal_for(t0_umap$batch),  "Batch",     labels = FALSE, legend = TRUE)
+s_f <- t0_panel("bat1", "bat2", "sub",    pal_for(t0_umap$sub),    "Library",   labels = FALSE, legend = TRUE)
+```
+
+```{r}
+p_t0_supp <- (s_a | s_b | s_c) / (s_d | s_e | s_f)
+ggsave("t0_umaps_supp.svg", p_t0_supp, width = 120, height = 60, units = "mm",
+       device = svglite::svglite, fix_text_size = FALSE)
+```
+
+
+# Doublet finder
+Commented out for long run-time as this is not one of the main analyses.
+
+```{r doublet-finding}
+#library(scDblFinder); library(SingleCellExperiment); library(dplyr); library(ggplot2)
+
+# t0_obj <- JoinLayers(t0_obj)      # needed only if RNA counts are split into layers (Seurat v5)
+
+#sce <- as.SingleCellExperiment(matrix.su_T0_500g_harmony_3432, assay = "RNA")    # raw counts
+#set.seed(1)
+#sce <- scDblFinder(sce, samples = "orig.ident")          # doublets form within a library
+```
+
+```{r}
+#matrix.su_T0_500g_harmony_3432$dbl_score <- sce$scDblFinder.score
+#matrix.su_T0_500g_harmony_3432$dbl_class <- sce$scDblFinder.class
+
+#md0 <- matrix.su_T0_500g_harmony_3432@meta.data
+#mean(md0$dbl_class == "doublet")                         # overall doublet rate
+
+## ── Per-cluster summary ───────────────────────────────────────────────────
+#col_k10 <- "Kinit10_K10"     # check the name: grep("K10", colnames(md0), value = TRUE)
+#col_k6  <- "Kinit10_K6"
+
+#dbl_summary <- function(col, label) {
+#  md0 %>%
+#    group_by(cluster = as.character(.data[[col]])) %>%
+#    summarise(n            = n(),
+#              pct_doublet  = 100 * mean(dbl_class == "doublet"),
+#              median_score = median(dbl_score),
+#              median_genes = median(nFeature_RNA),
+#              .groups = "drop") %>%
+#    mutate(resolution = label)
+#}
+
+#dbl_tab <- bind_rows(dbl_summary(col_k10, "K = 10"), dbl_summary(col_k6, "K = 6"))
+#dbl_tab
+
+```
+
+
+
+
+```{r}
+gene_groups <- list(
+  "Stem"   = c("Elf5", "Esrrb", "Gm1673"),
+  "Primed" = c("Apoe", "Malat1", "Krt18", "Rhox6", "Rhox9", "Lgals3", "Hand1")
+)
+genes <- unlist(gene_groups)
+genes <- genes[genes %in% rownames(t0_obj)]          # drop any not in the data
+
+avg <- AverageExpression(t0_obj, features = genes, group.by = col_k6,
+                         assays = "RNA", layer = "data")$RNA
+avg <- log1p(as.matrix(avg))
+z   <- t(scale(t(avg)))                              # z-score each gene across clusters
+
+hm <- as.data.frame(z) %>%
+  tibble::rownames_to_column("gene") %>%
+  tidyr::pivot_longer(-gene, names_to = "cluster", values_to = "z") %>%
+  mutate(cluster = sub("^g", "", cluster),           # AverageExpression may prefix numbers
+         group   = factor(rep(names(gene_groups), lengths(gene_groups))[match(gene, unlist(gene_groups))],
+                          levels = names(gene_groups)),
+         gene    = factor(ifelse(gene == "Gm1673", "Nicol1", gene),
+                          levels = ifelse(genes == "Gm1673", "Nicol1", genes)),
+         cluster = factor(cluster, levels = rev(sort(unique(cluster)))))
+
+p_t0_heat <- ggplot(hm, aes(gene, cluster, fill = z)) +
+  geom_tile(colour = "white", linewidth = 0.2) +
+  scale_fill_gradient2(low = "#1B7837", mid = "#F7F7F7", high = "#762A83",
+                       limits = c(-2, 2), oob = scales::squish,
+                       name = "Avg. exp.\n(z-score)") +
+  facet_grid(~ group, scales = "free_x", space = "free_x") +
+  labs(x = NULL, y = "t0 cluster") +
+  theme_minimal(base_size = 5.2) +
+  theme(panel.grid      = element_blank(),
+        axis.text.x     = element_text(angle = 90, hjust = 1, vjust = 0.5,
+                                       face = "italic", colour = "black"),
+        axis.text.y     = element_text(colour = "black"),
+        strip.text      = element_text(size = 5.2),
+        panel.spacing.x = unit(0.8, "mm"),
+        legend.key.size = unit(2, "mm"),
+        legend.text     = element_text(size = 5),
+        legend.title    = element_text(size = 5))
+
+ggsave("t0_marker_heatmap.pdf", p_t0_heat, width = 53, height = 28, units = "mm")
+```
+
+
+
+```{r}
+## ── Settings ───────────────────────────────────────────────────────────────
+DefaultAssay(harmony_500g_matrix.su_I) <- "RNA"
+clus_col   <- "K10_run2"
+ord        <- c("3", "7", "2", "5", "6", "4", "8", "1", "9", "0")   # Tempora order
+score_file <- "genes_ranked_merge2.csv"                    # genes x clusters
+
+genes <- c("Gcm1", "Gjb2", "Cxadr",      # LP
+           "Gjb3", "Plac1", "Cdkn1c",    # JZP
+           "Elf5", "Eomes", "Sox2",
+           "Cldn4", "Top2a", "Flt1", "H2-D1")      # TSC
+pretty  <- function(g) ifelse(g == "Gm1673", "Nicol1", g)
+gene_lv <- rev(pretty(genes))          
+
+library(tidyr)
+
+scores_long <- read.csv(score_file)
+
+S <- scores_long %>%
+  mutate(cluster_k = as.character(cluster_k)) %>%
+  dplyr::select(gene, cluster_k, score) %>%
+  pivot_wider(names_from = cluster_k, values_from = score) %>%
+  tibble::column_to_rownames("gene") %>%
+  as.matrix()
+
+dim(S)                                   # genes x clusters
+table(scores_long$cluster_k)             # rows per cluster
+setdiff(genes, rownames(S))              # genes missing from the file
+colSums(is.na(S[intersect(genes, rownames(S)), ]))   # gaps per cluster
+
+setdiff(genes, rownames(S)); setdiff(genes, rownames(harmony_500g_matrix.su_I))   # should both be empty
+
+## ── Shared style ───────────────────────────────────────────────────────────
+x_scale <- scale_x_discrete(limits = ord, expand = c(0, 0))
+theme_fig <- theme_classic(base_size = 5.5) +
+  theme(axis.text        = element_text(size = 5.5, colour = "black"),
+        axis.line        = element_line(linewidth = 0.2),
+        axis.ticks       = element_line(linewidth = 0.2),
+        strip.background = element_blank(),
+        strip.text.y     = element_text(size = 5, angle = 0, hjust = 0),
+        panel.spacing.y  = unit(0.6, "mm"),
+        legend.key.size  = unit(2, "mm"),
+        legend.text      = element_text(size = 5),
+        legend.title     = element_text(size = 5))
+no_x <- theme(axis.text.x = element_blank(), axis.ticks.x = element_blank(),
+              axis.title.x = element_blank(), axis.line.x = element_blank())
+
+## ── Top: age composition ───────────────────────────────────────────────────
+age_cols <- c("0"  = "#77AADD",   # light blue
+              "1"  = "#99DDFF",   # pale cyan
+              "4"  = "#EEDD88",   # light gold (not pure yellow — has enough saturation to read)
+              "24" = "#EE8866",   # light terracotta/orange
+              "36" = "#BBCC33",   # light pink
+              "48" = "#FFAABB")   # light olive-green
+
+md   <- harmony_500g_matrix.su_I@meta.data
+comp <- md %>%
+  dplyr::count(cluster = as.character(.data[[clus_col]]),
+               Age = factor(as.character(Age), levels = names(age_cols))) %>%
+  group_by(cluster) %>% mutate(prop = n / sum(n)) %>% ungroup()
+bg_late <- mean(md$Age %in% c(24, 36, 48))       # late share of all cells
+
+p_age <- ggplot(comp, aes(cluster, prop, fill = Age)) +
+  geom_col(width = 0.85) +
+  geom_hline(yintercept = bg_late, linetype = "dashed", linewidth = 0.2) +
+  scale_fill_manual(values = age_cols, name = "Age (h)") +
+  scale_y_continuous(breaks = c(0, 1), labels = c("0", "100%"), expand = c(0, 0)) +
+  x_scale + labs(y = "Cells") + theme_fig + no_x
+
+## ── Middle: expression dot plot ────────────────────────────────────────────
+## 1. Raw dot-plot data, no gene ordering yet
+dp_raw <- DotPlot(harmony_500g_matrix.su_I, features = genes, group.by = clus_col)$data
+
+## 2. Order genes by where they peak along the Tempora order
+gene_order <- dp_raw %>%
+  mutate(pos = match(as.character(id), ord)) %>%
+  group_by(features.plot) %>%
+  summarise(peak     = pos[which.max(avg.exp.scaled)],
+            centroid = sum(pos * avg.exp) / sum(avg.exp),
+            .groups  = "drop") %>%
+  arrange(peak, centroid) %>%
+  pull(features.plot) %>%
+  as.character()
+
+## 3. Levels, then the ordered dot-plot data
+gene_lv <- rev(pretty(gene_order))   # tall layout: earliest-peaking gene at the top
+
+dp <- dp_raw %>%
+  mutate(gene    = factor(pretty(as.character(features.plot)), levels = gene_lv),
+         cluster = as.character(id))
+
+p_dot <- ggplot(dp, aes(cluster, gene)) +
+  geom_point(aes(size = pct.exp, colour = avg.exp.scaled)) +
+  scale_size_area(max_size = 2.2, name = "% expressing") +
+  scale_colour_gradient(low = "grey90", high = "#08306B", name = "Avg. exp.\n(scaled)") +
+  x_scale + labs(y = NULL) + theme_fig + no_x +
+  theme(axis.text.y = element_text(face = "italic"))
+
+## ── Bottom: scFLAME gene scores ────────────────────────────────────────────
+hs <- as.data.frame(S[genes, ord, drop = FALSE]) %>%
+  tibble::rownames_to_column("g") %>%
+  tidyr::pivot_longer(-g, names_to = "cluster", values_to = "score") %>%
+  mutate(gene  = factor(pretty(g), levels = gene_lv))
+lim <- max(abs(hs$score))
+
+p_score <- ggplot(hs, aes(cluster, gene, fill = score)) +
+  geom_tile(colour = "white", linewidth = 0.2) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       limits = c(-lim, lim), name = "scFLAME\nscore") +
+  x_scale + labs(x = "scFLAME cluster (Tempora order)", y = NULL) + theme_fig +
+  theme(axis.text.y = element_text(face = "italic"),
+        axis.line = element_blank(), axis.ticks.y = element_blank())
+
+## ── Assemble ───────────────────────────────────────────────────────────────
+p_markers <- p_age /  p_score +
+  plot_layout(heights = c(0.5, 3), guides = "collect")
+p_markers
+
+ggsave("inhibit_markers.pdf", p_markers, width = 80, height = 70, units = "mm")
+```
+
+```{r}
+clus_col <- "K10_run2"
+ord      <- c("3", "7", "2", "5", "6", "4", "8", "1", "9", "0")   # Tempora order
+
+genes <- c("Gcm1", "Gjb2", "Cxadr",      # LP
+           "Gjb3", "Plac1", "Cdkn1c", "Ascl2",   # JZP
+           "Phlda2", "Krt18",
+           "Gm1673", "Elf5", "Eomes", "Sox2",
+           "Cldn4")      # TSC
+pretty  <- function(g) ifelse(g == "Gm1673", "Nicol1", g)
+gene_lv <- pretty(genes)                  # left to right
+
+y_scale <- scale_y_discrete(limits = rev(ord))   # first Tempora cluster at the top
+
+theme_fig <- theme_classic(base_size = 5.1) +
+  theme(axis.text       = element_text(size = 5.05, colour = "black"),
+        axis.line       = element_line(linewidth = 0.2),
+        axis.ticks      = element_line(linewidth = 0.2),
+        plot.title      = element_text(size = 5.2, hjust = 0.5),
+        legend.key.size = unit(2, "mm"),
+        legend.text     = element_text(size = 5),
+        legend.title    = element_text(size = 5),
+        plot.margin     = margin(1, 1, 1, 1))
+no_y <- theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(),
+              axis.title.y = element_blank(), axis.line.y = element_blank())
+gene_x <- theme(axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5,
+                                           face = "italic"))
+
+## ── Left: age composition ──────────────────────────────────────────────────
+age_cols <- c("0"  = "#77AADD",   # light blue
+              "1"  = "#99DDFF",   # pale cyan
+              "4"  = "#EEDD88",   # light gold (not pure yellow — has enough saturation to read)
+              "24" = "#EE8866",   # light terracotta/orange
+              "36" = "#BBCC33",   # light pink
+              "48" = "#FFAABB")   # light olive-green
+md   <- harmony_500g_matrix.su_I@meta.data
+comp <- md %>%
+  dplyr::count(cluster = as.character(.data[[clus_col]]),
+               Age = factor(as.character(Age), levels = names(age_cols))) %>%
+  group_by(cluster) %>% mutate(prop = n / sum(n)) %>% ungroup()
+bg_early <- mean(md$Age %in% c(0, 1, 4))      # early share of all cells
+
+p_age <- ggplot(comp, aes(prop, cluster, fill = Age)) +
+  geom_col(width = 0.8, position = position_stack(reverse = TRUE)) +   # 0 h on the left
+  geom_vline(xintercept = bg_early, linetype = "dashed", linewidth = 0.2) +
+  scale_fill_manual(values = age_cols, name = "Age (h)") +
+  scale_x_continuous(breaks = c(0, 1), labels = c("0", "100%"), expand = c(0, 0)) +
+  y_scale + labs(x = "Cells", y = "Cluster") + ggtitle("Age") + theme_fig
+
+## ── Middle: expression dot plot ────────────────────────────────────────────
+dp_raw <- DotPlot(harmony_500g_matrix.su_I, features = genes, group.by = clus_col)$data
+
+## 2. Order genes by where they peak along the Tempora order
+gene_order <- dp_raw %>%
+  mutate(pos = match(as.character(id), ord)) %>%
+  group_by(features.plot) %>%
+  summarise(peak     = pos[which.max(avg.exp.scaled)],
+            centroid = sum(pos * avg.exp) / sum(avg.exp),
+            .groups  = "drop") %>%
+  arrange(peak, centroid) %>%
+  pull(features.plot) %>%
+  as.character()
+
+## 3. Levels, then the ordered dot-plot data
+gene_lv <- pretty(gene_order)   # tall layout: earliest-peaking gene at the top
+
+dp <- dp_raw %>%
+  mutate(gene    = factor(pretty(as.character(features.plot)), levels = gene_lv),
+         cluster = as.character(id))
+
+p_dot <- ggplot(dp, aes(gene, cluster)) +
+  geom_point(aes(size = pct.exp, colour = avg.exp.scaled)) +
+  scale_size_area(max_size = 2, name = "% expressing") +
+  scale_colour_gradient2(low = "#6FE04B", mid = "grey65", high = "#9B30E0",
+                         midpoint = 0.5, name = "Avg. exp.\n(scaled)") +
+  y_scale + labs(x = NULL) + ggtitle("Expression") +
+  theme_fig + no_y + gene_x
+
+## ── Right: scFLAME gene scores ─────────────────────────────────────────────
+S_plot <- matrix(NA_real_, nrow = length(genes), ncol = length(ord),
+                 dimnames = list(genes, ord))
+have <- intersect(genes, rownames(S))
+S_plot[have, ] <- S[have, ord]
+
+hs <- as.data.frame(S_plot) %>%
+  tibble::rownames_to_column("g") %>%
+  tidyr::pivot_longer(-g, names_to = "cluster", values_to = "score") %>%
+  mutate(gene = factor(pretty(g), levels = gene_lv))
+lim <- max(abs(hs$score), na.rm = TRUE)
+
+p_score <- ggplot(hs, aes(gene, cluster, fill = score)) +
+  geom_tile(colour = "white", linewidth = 0.2) +
+  scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                       limits = c(-lim, lim), na.value = "grey85",
+                       name = "scFLAME\nscore") +
+  y_scale + labs(x = NULL) + ggtitle("scFLAME score") +
+  theme_fig + no_y + gene_x + theme(axis.line = element_blank())
+
+## ── Assemble ───────────────────────────────────────────────────────────────
+p_markers <- p_age + p_dot + p_score +
+  plot_layout(widths = c(0.7, 3, 2), guides = "collect") &
+  theme(legend.position  = "bottom",
+        legend.box       = "horizontal",
+        legend.direction = "horizontal")
+p_markers
+
+ggsave("inhibit_markers_wide.pdf", p_markers, width = 115, height = 46, units = "mm")
+```
+
+
+
+```{r slingshot-plots}
+library(purrr)
+
+scflame_inhibit <- read.csv("subbatch_nolib/scflame_alloc_eii_gmm_rep4.csv")
+
+harmony_500g_matrix.su_I$scflame_K17 <- scflame_inhibit$cluster
+
+latent_inhibit <- read.csv("subbatch_nolib/scflame_latents_eii_gmm_rep4.csv")
+# Give the latent dimensions sensible names
+latent_inhibit <- as.matrix(latent_inhibit)
+colnames(latent_inhibit) <- paste0("latent_", seq_len(ncol(latent_inhibit)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_inhibit) <- colnames(harmony_500g_matrix.su_I)
+
+# Add it to the Seurat object
+harmony_500g_matrix.su_I[["latent_inhibit"]] <- CreateDimReducObject(
+  embeddings = latent_inhibit,
+  key = "LATENTSCFLAME_",
+  assay = DefaultAssay(harmony_500g_matrix.su_I)
+)
+
+harmony_500g_matrix.su_I <- RunUMAP(
+  harmony_500g_matrix.su_I,
+  reduction = "latent_inhibit",
+  dims = 1:ncol(latent_inhibit),
+  reduction.name = "latent_inhibit_umap"
+)
+
+scflame_inhibit_batch <- read.csv("batch_nolib/scflame_alloc_eii_gmm_rep0.csv")
+
+harmony_500g_matrix.su_I$scflame_batch <- scflame_inhibit_batch$cluster
+
+latent_inhibit_batch <- read.csv("batch_nolib/scflame_latents_eii_gmm_rep0.csv")
+# Give the latent dimensions sensible names
+latent_inhibit_batch <- as.matrix(latent_inhibit_batch)
+colnames(latent_inhibit_batch) <- paste0("latent_", seq_len(ncol(latent_inhibit_batch)))
+
+# IMPORTANT: use the Seurat cell names as rownames
+rownames(latent_inhibit_batch) <- colnames(harmony_500g_matrix.su_I)
+
+# Add it to the Seurat object
+harmony_500g_matrix.su_I[["latent_inhibit_batch"]] <- CreateDimReducObject(
+  embeddings = latent_inhibit_batch,
+  key = "LATENTSCFLAMEBATCH_",
+  assay = DefaultAssay(harmony_500g_matrix.su_I)
+)
+
+harmony_500g_matrix.su_I <- RunUMAP(
+  harmony_500g_matrix.su_I,
+  reduction = "latent_inhibit_batch",
+  dims = 1:ncol(latent_inhibit_batch),
+  reduction.name = "latent_inhibit_batch_umap"
+)
+
+
+conds <- tibble::tribble(
+  ~label,                     ~latent,         ~umap,               ~clusters,       ~root,
+  "Batch, K = 17",            "latent_inhibit_batch",  "latent_inhibit_batch_umap", "scflame_batch", "4",
+  "Library, K = 17",          "latent_inhibit",        "latent_inhibit_umap",       "scflame_K17",   "13",
+  "Library, K = 10 (merged)", "latent_merge",  "latent_merge_umap", "K10_run2",      "3"
+)
+
+## ── Fit one condition ──────────────────────────────────────────────────────
+fit_one <- function(label, umap, clusters, root, exclude, end, ...) {
+  U  <- Embeddings(harmony_500g_matrix.su_I, umap)[, 1:2]
+  cl <- as.character(harmony_500g_matrix.su_I@meta.data[[clusters]]); names(cl) <- colnames(harmony_500g_matrix.su_I)
+  use <- names(cl)[!is.na(cl)]
+
+  sl <- slingshot(U[use, ], clusterLabels = cl[use], start.clus = root)
+  pm <- slingPseudotime(sl); w <- slingCurveWeights(sl)
+  pt <- rowSums(pm * w, na.rm = TRUE) / rowSums(w)
+
+  curves <- imap_dfr(slingCurves(sl), ~ tibble(x = .x$s[.x$ord, 1],
+                                               y = .x$s[.x$ord, 2], lineage = .y))
+  cells  <- tibble(u1 = U[use, 1], u2 = U[use, 2], pt = pt[use],
+                   age = harmony_500g_matrix.su_I@meta.data[use, "Age"]) %>%
+    mutate(pt_s = (pt - min(pt)) / diff(range(pt)))
+
+  list(label = label, cells = cells, curves = curves,
+       rho = cor(cells$pt, cells$age, method = "spearman"))
+}
+
+fits <- pmap(conds, fit_one)
+map_dbl(fits, "rho") |> setNames(map_chr(fits, "label"))
+
+## ── Style ──────────────────────────────────────────────────────────────────
+pt_cols  <- brewer.pal(9, "YlGnBu")
+age_cols <- c("0" = "#9ECAE1", "1" = "#4292C6", "4" = "#08519C",
+              "24" = "#FDAE6B", "36" = "#F16913", "48" = "#A63603")
+
+theme_small <- theme_classic(base_size = 5.5) +
+  theme(plot.title      = element_text(size = 5.5, hjust = 0.5),
+        axis.text       = element_text(size = 5, colour = "black"),
+        axis.line       = element_line(linewidth = 0.2),
+        axis.ticks      = element_line(linewidth = 0.2),
+        legend.key.size = unit(2, "mm"),
+        legend.text     = element_text(size = 5),
+        legend.title    = element_text(size = 5),
+        plot.margin     = margin(1, 2, 1, 2))
+
+## ── UMAP panel ─────────────────────────────────────────────────────────────
+umap_panel <- function(f) {
+  ggplot(arrange(f$cells, pt_s), aes(u1, u2)) +
+    geom_point_rast(aes(colour = pt_s), size = 0.1, stroke = 0, raster.dpi = 600) +
+    geom_path(data = f$curves, aes(x, y, group = lineage),
+              linewidth = 0.4, colour = "black") +
+    scale_colour_gradientn(colours = pt_cols, name = "Pseudotime\n(scaled)",
+                           breaks = c(0, 1)) +
+    coord_fixed() + ggtitle(f$label) +
+    theme_void(base_size = 5.5) +
+    theme(plot.title = element_text(size = 5.5, hjust = 0.5),
+          legend.key.size = unit(2, "mm"),
+          legend.text = element_text(size = 5), legend.title = element_text(size = 5))
+}
+
+## ── Box plot panel ─────────────────────────────────────────────────────────
+box_panel <- function(f) {
+  ggplot(f$cells, aes(factor(age), pt_s, fill = factor(age))) +
+    geom_boxplot(outlier.shape = NA, linewidth = 0.2, width = 0.7) +
+    scale_fill_manual(values = age_cols, guide = "none") +
+    scale_y_continuous(breaks = c(0, 0.5, 1)) +
+    labs(x = "Age (h)", y = "Pseudotime",
+         title = sprintf("rho == %.2f", f$rho)) +
+    theme_small + theme(plot.title = element_text(size = 5))
+}
+
+## ── Assemble: UMAPs on top, box plots below ────────────────────────────────
+top    <- wrap_plots(purrr::map(fits, umap_panel), nrow = 1)
+bottom <- wrap_plots(purrr::map(fits, box_panel),  nrow = 1)
+
+p_sling <- top / bottom + plot_layout(heights = c(3, 1.2), guides = "collect")
+p_sling
+
+ggsave("slingshot_comparison.pdf", p_sling, width = 160, height = 75, units = "mm")
+
+
+```
+
+
+
+```{r technical-cluster-check, fig.width = 8, fig.height = 6}
+library(Seurat); library(dplyr); library(ggplot2); library(patchwork)
+
+clus_col <- "K10_run2"
+tech_cl  <- "4"
+
+## ── QC metrics (mouse gene names: mt- and Rps/Rpl) ────────────────────────
+harmony_500g_matrix.su_I[["pct_mito"]] <- PercentageFeatureSet(harmony_500g_matrix.su_I, pattern = "^mt-")
+harmony_500g_matrix.su_I[["pct_ribo"]] <- PercentageFeatureSet(harmony_500g_matrix.su_I, pattern = "^Rp[sl]")
+
+md <- harmony_500g_matrix.su_I@meta.data
+md$cluster <- factor(as.character(md[[clus_col]]),
+                     levels = c("3", "7", "2", "5", "6", "4", "8", "1", "9", "0"))
+
+## The library most of cluster 4 comes from
+tech_lib <- names(which.max(table(md$orig.ident[md$cluster == tech_cl])))
+tech_lib
+mean(md$orig.ident[md$cluster == tech_cl] == tech_lib)        # share of cluster 4 from it
+mean(md$cluster[md$orig.ident == tech_lib] == tech_cl)         # share of that library in cluster 4
+
+lib_cells  <- rownames(md)[md$orig.ident == tech_lib]
+c4_cells   <- lib_cells[md[lib_cells, "cluster"] == tech_cl]
+rest_cells <- setdiff(lib_cells, c4_cells)
+
+## ── Shared small theme ─────────────────────────────────────────────────────
+theme_sub <- theme_classic(base_size = 5.2) +
+  theme(axis.text        = element_text(size = 5, colour = "black"),
+        axis.title       = element_text(size = 5.2),
+        plot.title       = element_text(size = 5.2, hjust = 0.5),
+        strip.text       = element_text(size = 5),
+        strip.background = element_blank(),
+        axis.line        = element_line(linewidth = 0.2),
+        axis.ticks       = element_line(linewidth = 0.2),
+        plot.margin      = margin(1, 2, 1, 2))
+
+## ── 1–2: % ribo and % mito, all clusters ──────────────────────────────────
+qc_violin <- function(var, ylab) {
+  ggplot(md, aes(cluster, .data[[var]], fill = cluster)) +
+    geom_violin(scale = "width", linewidth = 0.15, colour = NA) +
+    geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.15, fill = "white") +
+    scale_fill_manual(values = cl_cols, guide = "none") +
+    labs(x = "Cluster (Tempora order)", y = ylab) +
+    theme_sub
+}
+p_ribo <- qc_violin("pct_ribo", "Ribosomal reads (%)")
+p_mito <- qc_violin("pct_mito", "Mitochondrial reads (%)")
+
+## ── Same metrics within the technical library: cluster 4 vs the rest ──────
+lib_md <- md %>%
+  filter(orig.ident == tech_lib) %>%
+  mutate(group = ifelse(cluster == tech_cl, "Cluster 4", "Rest of library")) %>%
+  tidyr::pivot_longer(c(pct_ribo, pct_mito, nFeature_RNA, nCount_RNA),
+                      names_to = "metric", values_to = "value") %>%
+  mutate(metric = factor(metric,
+                         levels = c("pct_ribo", "pct_mito", "nFeature_RNA", "nCount_RNA"),
+                         labels = c("Ribosomal (%)", "Mitochondrial (%)", "Genes", "UMIs")))
+
+p_lib <- ggplot(lib_md, aes(group, value, fill = group)) +
+  geom_boxplot(outlier.size = 0.1, outlier.stroke = 0, linewidth = 0.15) +
+  facet_wrap(~ metric, scales = "free_y", nrow = 1) +
+  scale_fill_manual(values = c("Cluster 4" = "grey40", "Rest of library" = "grey85"),
+                    guide = "none") +
+  labs(x = NULL, y = NULL, title = paste("Within library", tech_lib)) +
+  theme_sub +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+## ── 3a: within-library DEGs, cluster 4 vs rest of the same library ───────
+harmony_500g_matrix.su_I <- NormalizeData(harmony_500g_matrix.su_I, verbose = FALSE)
+
+harmony_500g_matrix.su_I$lib_group <- NA_character_
+harmony_500g_matrix.su_I$lib_group[c4_cells]   <- "c4"
+harmony_500g_matrix.su_I$lib_group[rest_cells] <- "rest"
+
+deg <- FindMarkers(harmony_500g_matrix.su_I, group.by = "lib_group",
+                   ident.1 = "c4", ident.2 = "rest",
+                   logfc.threshold = 0.25, min.pct = 0.1) %>%
+  tibble::rownames_to_column("gene") %>%
+  filter(p_val_adj < 0.05)
+
+c(length(c4_cells), length(rest_cells), nrow(deg))   # sanity check
+top_deg <- bind_rows(slice_max(deg, avg_log2FC, n = 10),
+                     slice_min(deg, avg_log2FC, n = 10))
+
+p_deg <- ggplot(top_deg, aes(avg_log2FC, reorder(gene, avg_log2FC),
+                             fill = avg_log2FC > 0)) +
+  geom_col(width = 0.6) +
+  scale_fill_manual(values = c(`TRUE` = "#B2182B", `FALSE` = "#2166AC"), guide = "none") +
+  labs(x = "log2FC, cluster 4 vs rest of library", y = NULL,
+       title = "Top within-library DEGs") +
+  theme_sub +
+  theme(axis.text.y = element_text(face = "italic", size = 4.5))
+
+## ── 3b: top scFLAME scores for cluster 4 ──────────────────────────────────
+scores_long <- read.csv(score_file)
+top_score <- scores_long %>%
+  filter(as.character(cluster_k) == tech_cl) %>%
+  slice_max(score, n = 15)
+
+p_score <- ggplot(top_score, aes(score, reorder(gene, score))) +
+  geom_col(width = 0.6, fill = "grey40") +
+  labs(x = "scFLAME score", y = NULL, title = "Top scFLAME scores, cluster 4") +
+  theme_sub +
+  theme(axis.text.y = element_text(face = "italic", size = 4.5))
+
+## ── Assemble and save ──────────────────────────────────────────────────────
+p_tech <- (p_ribo | p_mito) / p_lib / (p_deg | p_score) +
+  plot_layout(heights = c(1, 0.9, 1.6))
+p_tech
+```
+```{r}
+md %>% filter(orig.ident == tech_lib) %>%
+  group_by(group = ifelse(cluster == tech_cl, "Cluster 4", "Rest")) %>%
+  summarise(median_genes = median(nFeature_RNA), median_umis = median(nCount_RNA))
+```
+
+
+
+```{r}
+p_tech2 <- (p_ribo / p_mito/ p_deg) +
+  plot_layout(heights = c(1, 1, 1.6))
+
+ggsave("technical_cluster_check.pdf", p_tech2, width = 55, height = 100, units = "mm")
+```
+
+
+
+
+
+```{r}
+mpas <- c("Phlda1", "Spry2", "Spry4", "Etv4", "Etv5",
+          "Dusp4", "Dusp6", "Ccnd1", "Epha2", "Epha4")
+
+mat <- GetAssayData(harmony_500g_matrix.su_I, assay = "RNA", layer = "data")[mpas, ]
+Z   <- t(scale(t(as.matrix(mat))))           # z-score each gene across all cells
+Z[is.na(Z)] <- 0
+harmony_500g_matrix.su_I$MPAS <- colSums(Z) / sqrt(length(mpas))   # scaled sum, keeps it comparable
+
+md <- harmony_500g_matrix.su_I@meta.data %>%
+  tibble::rownames_to_column("cell") %>%
+  mutate(group = case_when(
+    Age == 0                           ~ "t0",
+    K10_run2 == "4"                    ~ "Cluster 4 (t36)",
+    orig.ident == tech_lib & Age == 36 ~ "Rest of library (t36)",
+    Age == 36                          ~ "Other t36",
+    Age == 48                          ~ "t48",
+    TRUE                               ~ NA_character_)) %>%
+  filter(!is.na(group)) %>%
+  mutate(group = factor(group, levels = c("t0", "Cluster 4 (t36)",
+                                          "Rest of library (t36)",
+                                          "Other t36", "t48")))
+
+md %>% group_by(group) %>% summarise(n = n(), median_MPAS = median(MPAS))
+
+grp_cols <- c("t0" = "#9ECAE1", "Cluster 4 (t36)" = "grey40",
+              "Rest of library (t36)" = "#FDAE6B",
+              "Other t36" = "#F16913", "t48" = "#A63603")
+
+p_mek <- ggplot(md, aes(group, MPAS, fill = group)) +
+  geom_violin(scale = "width", linewidth = 0.15, colour = NA) +
+  geom_boxplot(width = 0.12, outlier.shape = NA, linewidth = 0.15, fill = "white") +
+  scale_fill_manual(values = grp_cols, guide = "none") +
+  labs(x = NULL, y = "MPAS score") +
+  theme_classic(base_size = 5.1) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1, size = 5, colour = "black"),
+        axis.line = element_line(linewidth = 0.2), axis.ticks = element_line(linewidth = 0.2))
+```
+
+
+```{r}
+ggsave("mek_pathway.pdf", p_mek, width = 42, height = 31, units = "mm")
+```
+
+
+```{r}
+md <- harmony_500g_matrix.su_I@meta.data
+
+k10_order   <- c("3", "7", "2", "5", "6", "4", "8", "1", "9", "0")   # Tempora order
+paper_order <- c("9", "16", "11", "5", "1", "15", "10", "12", "2",
+                 "3", "6", "7", "13", "8", "14", "4", "0")           # original, time-sorted
+
+cross <- md %>%
+  transmute(k10   = factor(as.character(K10_run2), levels = rev(k10_order)),
+            paper = factor(as.character(SCT_snn_res.0.8), levels = paper_order)) %>%
+  dplyr::count(k10, paper) %>%
+  tidyr::complete(k10, paper, fill = list(n = 0)) %>%
+  group_by(k10) %>%
+  mutate(pct = 100 * n / sum(n)) %>%
+  ungroup()
+
+p_cross <- ggplot(cross, aes(paper, k10, fill = pct)) +
+  geom_tile(colour = "grey85", linewidth = 0.2) +
+  scale_fill_gradient(low = "white", high = "#08519C", limits = c(0, 100),
+                      name = "% of row") +
+  scale_x_discrete(expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = "Original Inhibit cluster (time-sorted)",
+       y = "scFLAME cluster (Tempora order)") +
+  theme_classic(base_size = 5) +
+  theme(axis.text       = element_text(size = 5, colour = "black"),
+        axis.title      = element_text(size = 5),
+        axis.line       = element_blank(),
+        axis.ticks      = element_line(linewidth = 0.2),
+        legend.key.size = unit(2, "mm"),
+        legend.text     = element_text(size = 5),
+        legend.title    = element_text(size = 5))
+p_cross
+
+ggsave("supp_cluster_correspondence.pdf", p_cross, width = 60, height = 35,
+       units = "mm")
+```
+
